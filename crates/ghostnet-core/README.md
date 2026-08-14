@@ -1,0 +1,52 @@
+# ghostnet-core
+
+The shared Rust core: signed object model, Ed25519 identity, SQLite persistence, TTL/expiry, local feed query. Exposed to Swift via UniFFI proc-macros (no `.udl` file — see `src/lib.rs`).
+
+## Status: written, not yet compiled
+
+This crate was written in a sandbox with no Rust toolchain and no network access to rustup.rs or crates.io. It has not been built or tested. Treat that as the actual first task, not a formality:
+
+```bash
+cd crates/ghostnet-core
+cargo build
+cargo test
+```
+
+### Known likely snag on first build
+
+`ed25519-dalek` v2's `rand_core` dependency and the top-level `rand` crate's `rand_core` re-export don't always line up automatically depending on which patch versions Cargo resolves — `OsRng` from `rand::rngs::OsRng` needs to satisfy the `CryptoRngCore` bound `SigningKey::generate` expects. If `cargo build` complains about `OsRng` not implementing the right trait, either:
+
+- pin `rand = "0.8.5"` explicitly, or
+- switch to `ed25519_dalek::SigningKey::generate` with `rand_core::OsRng` (the `rand_core` crate directly, added as an explicit dependency) instead of `rand::rngs::OsRng`.
+
+This is a common, well-documented version-alignment issue in the Rust crypto ecosystem, not a sign anything else is wrong.
+
+## Generating Swift bindings
+
+Once the crate builds:
+
+```bash
+cargo build --lib
+cargo run --features=uniffi/cli --bin uniffi-bindgen generate \
+  --library target/debug/libghostnet_core.dylib \
+  --language swift \
+  --out-dir ../../apps/ios/Generated
+```
+
+(`.dylib` on macOS, `.so` on Linux — match whatever `cargo build` actually produced.) This generates `ghostnet_core.swift` plus a C header/modulemap that the Xcode project needs to import. For an actual iOS device/simulator build later, you'll cross-compile for `aarch64-apple-ios` and `aarch64-apple-ios-sim` and package the result as an `.xcframework` — see `docs/GhostNet_Implementation.md` for the target architecture; the exact `cargo build --target` invocations and `xcodebuild -create-xcframework` step aren't written yet since they need to be verified on macOS.
+
+## What's implemented
+
+- `GhostNetCore::new(db_path)` — opens/creates SQLite, loads or generates an Ed25519 identity.
+- `create_object(...)` — builds a `SignedObjectRecord`, canonically CBOR-encodes it, hashes it (SHA-256) for the id, signs it, stores it.
+- `ingest_object(record)` — re-derives the hash and verifies the signature before ever storing or trusting a peer-supplied object. Rejects tampered or malformed objects with an error; silently drops (returns `false` for) duplicates and already-expired objects, per the implementation doc's "expired/blocked/invalid objects are not blindly propagated."
+- `feed(ghost_scope)` — chronological, TTL-filtered feed for a scope. No ranking beyond recency yet.
+- `purge_expired()` — deletes expired rows.
+
+## What's not implemented yet (deliberately — see CLAUDE.md, small vertical slices)
+
+- Peer synchronization / inventory exchange (implementation doc §9) — this crate handles a single object at a time; the "which objects does peer X have that I don't" logic doesn't exist yet.
+- Media manifests / chunking (concept doc §5).
+- Ranking beyond recency (concept doc §9).
+- Blocking, muting, rate limits (concept doc §15).
+- Ghost split/merge/scope logic (concept doc §3, implementation doc §16) — `ghost_scope` today is just an opaque string the caller provides.

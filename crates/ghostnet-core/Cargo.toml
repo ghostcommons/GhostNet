@@ -1,0 +1,26 @@
+[package]
+name = "ghostnet-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ghostnet_core"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+uniffi = { version = "0.28", features = ["cli"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+rusqlite = { version = "0.31", features = ["bundled"] }
+ciborium = "0.2"
+sha2 = "0.10"
+thiserror = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
+[dev-dependencies]
+# none yet — tests below use only std + the crate's own deps
