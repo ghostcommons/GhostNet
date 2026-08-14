@@ -1,0 +1,4 @@
+module ghostnet_coreFFI {
+    header "ghostnet_coreFFI.h"
+    export *
+}

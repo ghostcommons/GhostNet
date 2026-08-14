@@ -1,14 +1,7 @@
 import Foundation
 
-// Thin wrapper around the UniFFI-generated bindings for `ghostnet-core`.
-//
-// NOT YET COMPILED AGAINST REAL BINDINGS. `ghostnet-core` hasn't been built
-// in this repo yet (see crates/ghostnet-core/README.md), so the generated
-// `GhostNetCore` / `SignedObjectRecord` / `Identity` / `GhostNetError` Swift
-// types referenced below don't exist as real UniFFI output yet — this file
-// is written against the API surface `src/lib.rs` exports so that once
-// `apps/ios/Generated/ghostnet_core.swift` exists, this should need only
-// minor adjustment, not a rewrite.
+// Thin wrapper around the UniFFI-generated bindings for `ghostnet-core`
+// (`apps/ios/Generated/ghostnet_core.swift`).
 //
 // Keep app code talking to `GhostNetStore`, not the generated bindings
 // directly — if UniFFI's generated names/shapes shift slightly across
@@ -21,47 +14,45 @@ enum GhostNetStoreError: Error {
 /// App-facing wrapper over the Rust core. One instance per app launch,
 /// backed by a SQLite file in the app's Documents directory.
 final class GhostNetStore {
-    // Once real bindings exist this holds a `GhostNetCore` (the UniFFI
-    // object). Left as `Any` here purely so this file compiles standalone
-    // before that type exists — replace with the real type when wiring in
-    // the generated bindings.
-    private let core: Any
+    private let core: GhostNetCore
 
     static func open() throws -> GhostNetStore {
         let dbURL = try FileManager.default
             .url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("ghostnet.sqlite")
 
-        // Real implementation once bindings exist:
-        //   let core = try GhostNetCore(dbPath: dbURL.path)
-        //   return GhostNetStore(core: core)
-        //
-        // Placeholder until then so the rest of the app has something to
-        // build/run against:
-        return GhostNetStore(core: dbURL.path)
+        do {
+            let core = try GhostNetCore(dbPath: dbURL.path)
+            return GhostNetStore(core: core)
+        } catch {
+            throw GhostNetStoreError.underlying(String(describing: error))
+        }
     }
 
-    private init(core: Any) {
+    private init(core: GhostNetCore) {
         self.core = core
     }
 
     func identityPublicKeyHex() -> String {
-        // Real: core.identity().publicKeyHex
-        "‹pending real UniFFI bindings›"
+        core.identity().publicKeyHex
     }
 
     func createTextPost(ghostScope: String, text: String, ttlSeconds: Int64?) throws -> GhostNetObject {
-        // Real:
-        //   let record = try core.createObject(
-        //       objectType: "post", ghostScope: ghostScope, payload: text, ttlSeconds: ttlSeconds)
-        //   return GhostNetObject(record: record)
-        throw GhostNetStoreError.underlying("ghostnet-core bindings not wired in yet")
+        do {
+            let record = try core.createObject(
+                objectType: "post", ghostScope: ghostScope, payload: text, ttlSeconds: ttlSeconds)
+            return GhostNetObject(record: record)
+        } catch {
+            throw GhostNetStoreError.underlying(String(describing: error))
+        }
     }
 
     func feed(ghostScope: String) throws -> [GhostNetObject] {
-        // Real:
-        //   return try core.feed(ghostScope: ghostScope).map(GhostNetObject.init(record:))
-        []
+        do {
+            return try core.feed(ghostScope: ghostScope).map(GhostNetObject.init(record:))
+        } catch {
+            throw GhostNetStoreError.underlying(String(describing: error))
+        }
     }
 }
 
@@ -76,6 +67,13 @@ struct GhostNetObject: Identifiable {
     let ghostScope: String
     let payload: String
 
-    // Real: init(record: SignedObjectRecord) { ... map fields, createdAt =
-    // Date(timeIntervalSince1970: TimeInterval(record.createdAt)) ... }
+    init(record: SignedObjectRecord) {
+        id = record.id
+        objectType = record.objectType
+        authorPublicKeyHex = record.authorPublicKeyHex
+        createdAt = Date(timeIntervalSince1970: TimeInterval(record.createdAt))
+        expiresAt = record.expiresAt.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        ghostScope = record.ghostScope
+        payload = record.payload
+    }
 }

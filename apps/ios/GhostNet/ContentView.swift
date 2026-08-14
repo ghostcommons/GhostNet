@@ -31,8 +31,10 @@ struct ContentView: View {
                 HStack {
                     TextField("Post something to this Ghost…", text: $draftText)
                         .textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("postTextField")
                     Button("Post") { createPost() }
                         .disabled(draftText.isEmpty)
+                        .accessibilityIdentifier("postButton")
                 }
 
                 List(objects) { object in
@@ -43,6 +45,7 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                .accessibilityIdentifier("feedList")
             }
             .padding()
             .navigationTitle("GhostNet (debug)")

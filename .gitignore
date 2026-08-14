@@ -15,5 +15,10 @@ xcuserdata/
 # left tracked for now since there's no CI yet and Xcode needs them present.
 # apps/ios/Generated/
 
+# Compiled Rust static libs packaged as an XCFramework (~60MB) — a build
+# artifact, not source. Regenerate with scripts/build-ios-xcframework.sh
+# before opening the Xcode project on a fresh clone.
+apps/ios/GhostNetCore.xcframework/
+
 # macOS
 .DS_Store

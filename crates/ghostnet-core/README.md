@@ -2,17 +2,17 @@
 
 The shared Rust core: signed object model, Ed25519 identity, SQLite persistence, TTL/expiry, local feed query. Exposed to Swift via UniFFI proc-macros (no `.udl` file — see `src/lib.rs`).
 
-## Status: written, not yet compiled
+## Status: builds and tests pass
 
-This crate was written in a sandbox with no Rust toolchain and no network access to rustup.rs or crates.io. It has not been built or tested. Treat that as the actual first task, not a formality:
+Verified on 2026-08-14 (macOS, rustc 1.97.1 / cargo 1.97.1): `cargo build` and `cargo test` both succeed as-is, and the `ed25519-dalek`/`rand_core` version snag described below did not occur with the dependency versions Cargo resolved on that run — flagging it in case a future `cargo update` reintroduces it.
 
 ```bash
 cd crates/ghostnet-core
 cargo build
-cargo test
+cargo test   # 8 passed; 0 failed
 ```
 
-### Known likely snag on first build
+### Possible snag on a future build
 
 `ed25519-dalek` v2's `rand_core` dependency and the top-level `rand` crate's `rand_core` re-export don't always line up automatically depending on which patch versions Cargo resolves — `OsRng` from `rand::rngs::OsRng` needs to satisfy the `CryptoRngCore` bound `SigningKey::generate` expects. If `cargo build` complains about `OsRng` not implementing the right trait, either:
 
@@ -23,17 +23,19 @@ This is a common, well-documented version-alignment issue in the Rust crypto eco
 
 ## Generating Swift bindings
 
-Once the crate builds:
+For ad hoc regeneration against a host build (this crate is a workspace member, so the `target/` dir is at the repo root, not under `crates/ghostnet-core/`):
 
 ```bash
 cargo build --lib
 cargo run --features=uniffi/cli --bin uniffi-bindgen generate \
-  --library target/debug/libghostnet_core.dylib \
+  --library ../../target/debug/libghostnet_core.dylib \
   --language swift \
   --out-dir ../../apps/ios/Generated
 ```
 
-(`.dylib` on macOS, `.so` on Linux — match whatever `cargo build` actually produced.) This generates `ghostnet_core.swift` plus a C header/modulemap that the Xcode project needs to import. For an actual iOS device/simulator build later, you'll cross-compile for `aarch64-apple-ios` and `aarch64-apple-ios-sim` and package the result as an `.xcframework` — see `docs/GhostNet_Implementation.md` for the target architecture; the exact `cargo build --target` invocations and `xcodebuild -create-xcframework` step aren't written yet since they need to be verified on macOS.
+(`.dylib` on macOS, `.so` on Linux — match whatever `cargo build` actually produced.) This generates `ghostnet_core.swift` plus a C header/modulemap that the Xcode project needs to import.
+
+For the real iOS device+simulator build, use `scripts/build-ios-xcframework.sh` from the repo root instead — it cross-compiles for `aarch64-apple-ios` and `aarch64-apple-ios-sim`, regenerates the bindings, and packages `apps/ios/GhostNetCore.xcframework`. Verified working on 2026-08-14; see the comment block at the top of that script for a header-search-path gotcha it works around (`module.modulemap` getting picked up twice and Clang erroring with "redefinition of module").
 
 ## What's implemented
 
