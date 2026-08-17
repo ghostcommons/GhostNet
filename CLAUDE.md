@@ -4,7 +4,11 @@ Read `docs/GhostNet_Concept.md` and `docs/GhostNet_Implementation.md` before mak
 
 ## Current phase
 
-**iOS-only, Phase 1 (core skeleton).** No Android work yet. No Rust cross-compilation for Android yet. The goal right now is a vertical slice: BLE discovery → Rust core validates/stores an object → SQLite → SwiftUI renders it. Not a feed, not ranking, not media — just proving the pipe works end to end on a real iPhone.
+**iOS-only, Phase 2.5 (encrypted BLE links).** No Android work yet. No Rust cross-compilation for Android yet.
+
+Phase 1 (core skeleton: Rust core validates/stores an object → SQLite → SwiftUI renders it) and Phase 2 (BLE discovery → real-device object exchange, single-hop, no relay) are both done — verified on real hardware (Phase 1: 2026-08-14; Phase 2: 2026-08-17, iPhone + iPad). See `README.md` and `apps/ios/README.md` for current, maintained status — don't rely on this file for milestone tracking, it goes stale.
+
+The current goal is Noise Protocol encryption for the Phase 2 BLE link (deferred from Phase 2's scope). Not a feed, not ranking, not media, not multi-hop relay yet.
 
 ## Non-negotiable invariants
 
@@ -27,6 +31,3 @@ Read `docs/GhostNet_Concept.md` and `docs/GhostNet_Implementation.md` before mak
 5. Document platform limitations and failed experiments in `docs/` rather than silently working around them.
 6. When adapting code from `bitchat` (see `docs/bitchat-lift-plan.md`), keep attribution comments pointing at the source file and commit, and strip anything bitchat-specific (Nostr fallback, Cashu tokens, nicknames/favorites, groups, boards, voice) rather than carrying it along unused.
 
-## Known gap from this scaffolding session
-
-The Rust crate in `crates/ghostnet-core` was written but **never compiled** — this session's sandbox had no Rust toolchain and blocked network access to rustup/crates.io. Treat `cargo build && cargo test` as the literal first task on real hardware, not a formality. Expect at least one dependency-version snag (see `crates/ghostnet-core/README.md`).

@@ -1,5 +1,7 @@
 # First task to hand Claude Code on your Mac
 
+**Historical.** This was Milestone 1's opening prompt, kept here as a record of the original framing, not as a current task list — Milestone 1 (2026-08-14) and Milestone 2 (2026-08-17) are both done and verified on real hardware. See `README.md` for current status.
+
 Paste this as the opening prompt in this repo:
 
 ---

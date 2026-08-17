@@ -35,6 +35,22 @@ targets:
       - framework: GhostNetCore.xcframework
         embed: false
 
+  GhostNetTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: GhostNetTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.ghostnet.GhostNetTests
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: GhostNet
+    dependencies:
+      - target: GhostNet
+
   GhostNetUITests:
     type: bundle.ui-testing
     platform: iOS
@@ -56,10 +72,12 @@ schemes:
     build:
       targets:
         GhostNet: all
+        GhostNetTests: [test]
         GhostNetUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
+        - GhostNetTests
         - GhostNetUITests

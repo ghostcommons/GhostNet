@@ -291,6 +291,16 @@ int8_t uniffi_ghostnet_core_fn_method_ghostnetcore_ingest_object(void*_Nonnull p
 uint32_t uniffi_ghostnet_core_fn_method_ghostnetcore_purge_expired(void*_Nonnull ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_FN_FUNC_DECODE_OBJECT
+#define UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_FN_FUNC_DECODE_OBJECT
+RustBuffer uniffi_ghostnet_core_fn_func_decode_object(RustBuffer bytes, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_FN_FUNC_ENCODE_OBJECT
+#define UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_FN_FUNC_ENCODE_OBJECT
+RustBuffer uniffi_ghostnet_core_fn_func_encode_object(RustBuffer record, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_FFI_GHOSTNET_CORE_RUSTBUFFER_ALLOC
 #define UNIFFI_FFIDEF_FFI_GHOSTNET_CORE_RUSTBUFFER_ALLOC
 RustBuffer ffi_ghostnet_core_rustbuffer_alloc(uint64_t size, RustCallStatus *_Nonnull out_status
@@ -569,6 +579,18 @@ void ffi_ghostnet_core_rust_future_free_void(uint64_t handle
 #ifndef UNIFFI_FFIDEF_FFI_GHOSTNET_CORE_RUST_FUTURE_COMPLETE_VOID
 #define UNIFFI_FFIDEF_FFI_GHOSTNET_CORE_RUST_FUTURE_COMPLETE_VOID
 void ffi_ghostnet_core_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_CHECKSUM_FUNC_DECODE_OBJECT
+#define UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_CHECKSUM_FUNC_DECODE_OBJECT
+uint16_t uniffi_ghostnet_core_checksum_func_decode_object(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_CHECKSUM_FUNC_ENCODE_OBJECT
+#define UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_CHECKSUM_FUNC_ENCODE_OBJECT
+uint16_t uniffi_ghostnet_core_checksum_func_encode_object(void
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_CHECKSUM_METHOD_GHOSTNETCORE_CREATE_OBJECT

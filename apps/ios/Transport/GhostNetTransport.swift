@@ -1,17 +1,15 @@
 import Foundation
 
 // Transport abstraction — modeled on bitchat's `Transport.swift` shape
-// (see docs/bitchat-lift-plan.md), trimmed to what GhostNet actually needs
-// right now. GhostNet's own invariant: "GhostNet has transports; GhostNet
-// is not a transport" — nothing above this protocol should know or care
-// whether it's talking to BLE, Wi-Fi Aware, or LAN.
+// (see docs/bitchat-lift-plan.md), trimmed to what GhostNet actually needs.
+// GhostNet's own invariant: "GhostNet has transports; GhostNet is not a
+// transport" — nothing above this protocol should know or care whether
+// it's talking to BLE, Wi-Fi Aware, or LAN.
 //
-// No real implementation yet. The real one is adapted from bitchat's
-// BLE/* files (BLEPeerRegistry, BLEFragment*, BLEConnectionScheduler,
-// BLEFanoutSelector, NoiseEncryptionService — see the lift plan doc for the
-// exact list) and requires Xcode + a real device to build and validate.
-// `MockTransport` below exists only so the app target compiles before that
-// work lands.
+// As of Milestone 2, `GhostNetBLETransport.swift` is the real
+// implementation (single-hop BLE, no Noise encryption yet — see that
+// file's header for full scope notes and docs/bitchat-lift-plan.md's
+// 2026-08-17 addendum for what was and wasn't adapted from bitchat).
 
 struct GhostNetPeerSnapshot: Equatable {
     let peerID: String
@@ -42,19 +40,9 @@ protocol GhostNetTransport: AnyObject {
 
     func currentPeers() -> [GhostNetPeerSnapshot]
 
-    /// Send raw object bytes to a specific peer (or broadcast if `peerID`
-    /// is nil, once relay/fanout is implemented).
+    /// Send raw object bytes to a specific peer, or broadcast to all
+    /// connected peers if `peerID` is nil. "Broadcast" means every direct
+    /// link this device currently has — there is no multi-hop relay/fanout
+    /// yet (single-hop only through Milestone 2).
     func send(objectBytes: Data, to peerID: String?)
-}
-
-/// Placeholder — does nothing. Swap for the bitchat-derived BLE transport
-/// once that adaptation work is done (docs/bitchat-lift-plan.md).
-final class MockTransport: GhostNetTransport {
-    weak var delegate: GhostNetTransportDelegate?
-    let localPeerID: String = UUID().uuidString
-
-    func start() {}
-    func stop() {}
-    func currentPeers() -> [GhostNetPeerSnapshot] { [] }
-    func send(objectBytes: Data, to peerID: String?) {}
 }

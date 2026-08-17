@@ -4,12 +4,12 @@ The shared Rust core: signed object model, Ed25519 identity, SQLite persistence,
 
 ## Status: builds and tests pass
 
-Verified on 2026-08-14 (macOS, rustc 1.97.1 / cargo 1.97.1): `cargo build` and `cargo test` both succeed as-is, and the `ed25519-dalek`/`rand_core` version snag described below did not occur with the dependency versions Cargo resolved on that run — flagging it in case a future `cargo update` reintroduces it.
+Verified on 2026-08-14 (macOS, rustc 1.97.1 / cargo 1.97.1): `cargo build` and `cargo test` both succeed as-is, and the `ed25519-dalek`/`rand_core` version snag described below did not occur with the dependency versions Cargo resolved on that run — flagging it in case a future `cargo update` reintroduces it. Milestone 2 (2026-08-17) added the wire encode/decode functions below and 4 more tests; the object model itself has now been exercised over a real BLE link between two physical devices, not just in-process.
 
 ```bash
 cd crates/ghostnet-core
 cargo build
-cargo test   # 8 passed; 0 failed
+cargo test   # 12 passed; 0 failed
 ```
 
 ### Possible snag on a future build
@@ -44,6 +44,7 @@ For the real iOS device+simulator build, use `scripts/build-ios-xcframework.sh` 
 - `ingest_object(record)` — re-derives the hash and verifies the signature before ever storing or trusting a peer-supplied object. Rejects tampered or malformed objects with an error; silently drops (returns `false` for) duplicates and already-expired objects, per the implementation doc's "expired/blocked/invalid objects are not blindly propagated."
 - `feed(ghost_scope)` — chronological, TTL-filtered feed for a scope. No ranking beyond recency yet.
 - `purge_expired()` — deletes expired rows.
+- `encode_object(record)` / `decode_object(bytes)` — CBOR wire framing of a full `SignedObjectRecord` for transport (e.g. BLE). Free functions, not `GhostNetCore` methods, since they don't touch the database or identity. Decoding is not validation — `ingest_object` still re-verifies the signature; see the transport-layer tests (`wire_encode_decode_roundtrips`, `decoded_wire_object_still_ingests_and_verifies`, `tampered_bytes_decode_but_fail_ingest`, `decode_object_rejects_garbage_bytes`).
 
 ## What's not implemented yet (deliberately — see CLAUDE.md, small vertical slices)
 

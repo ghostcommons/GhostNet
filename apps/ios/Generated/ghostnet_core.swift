@@ -493,6 +493,24 @@ fileprivate struct FfiConverterString: FfiConverter {
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterData: FfiConverterRustBuffer {
+    typealias SwiftType = Data
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Data {
+        let len: Int32 = try readInt(&buf)
+        return Data(try readBytes(&buf, count: Int(len)))
+    }
+
+    public static func write(_ value: Data, into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        writeBytes(&buf, value)
+    }
+}
+
 
 
 
@@ -788,6 +806,12 @@ public func FfiConverterTypeIdentity_lower(_ value: Identity) -> RustBuffer {
  * A signed, immutable social object — the only unit of synchronization.
  * Never model a post as a mutable row: a reaction is a new object
  * referencing another object's id, not an update to it.
+ *
+ * `Serialize`/`Deserialize` here are for the *wire* encoding
+ * (`encode_object`/`decode_object` below) — the full record, including
+ * `id`/`signature_hex`, as sent between peers over a transport like BLE.
+ * Distinct from `CanonicalFields`, which excludes `id`/`signature_hex`
+ * because those are derived from it, not inputs to it.
  */
 public struct SignedObjectRecord {
     public var id: String
@@ -1025,6 +1049,37 @@ fileprivate struct FfiConverterSequenceTypeSignedObjectRecord: FfiConverterRustB
         return seq
     }
 }
+/**
+ * Inverse of `encode_object`. Does not verify the signature or content
+ * hash — malformed CBOR is rejected here, but a well-formed, tampered
+ * record decodes successfully and is only caught by
+ * `GhostNetCore::ingest_object`'s `verify_record` call. Never treat a
+ * successful `decode_object` as validation.
+ */
+public func decodeObject(bytes: Data)throws  -> SignedObjectRecord {
+    return try  FfiConverterTypeSignedObjectRecord.lift(try rustCallWithError(FfiConverterTypeGhostNetError.lift) {
+    uniffi_ghostnet_core_fn_func_decode_object(
+        FfiConverterData.lower(bytes),$0
+    )
+})
+}
+/**
+ * CBOR-encodes a full `SignedObjectRecord` (including `id`/`signature_hex`)
+ * for transport between peers — e.g. over BLE. This is the wire format a
+ * transport layer sends as opaque bytes; it does not itself validate
+ * anything. Callers on the receiving end must still round-trip through
+ * `decode_object` and `GhostNetCore::ingest_object`, which re-derives the
+ * hash and verifies the signature before trusting the result — the
+ * transport layer only moves bytes, per CLAUDE.md's platform-ownership
+ * split.
+ */
+public func encodeObject(record: SignedObjectRecord)throws  -> Data {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeGhostNetError.lift) {
+    uniffi_ghostnet_core_fn_func_encode_object(
+        FfiConverterTypeSignedObjectRecord.lower(record),$0
+    )
+})
+}
 
 private enum InitializationResult {
     case ok
@@ -1040,6 +1095,12 @@ private var initializationResult: InitializationResult = {
     let scaffolding_contract_version = ffi_ghostnet_core_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
+    }
+    if (uniffi_ghostnet_core_checksum_func_decode_object() != 49140) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ghostnet_core_checksum_func_encode_object() != 18449) {
+        return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ghostnet_core_checksum_method_ghostnetcore_create_object() != 22146) {
         return InitializationResult.apiChecksumMismatch

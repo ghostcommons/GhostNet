@@ -8,18 +8,18 @@
 //! Exposed to Swift (and later Kotlin) via UniFFI proc-macros — see
 //! `uniffi-bindgen.rs` and `../../docs/GhostNet_Implementation.md`.
 //!
-//! NOTE: this crate has not been compiled in this repo yet. It was written
-//! in a sandbox with no Rust toolchain available (network access to
-//! rustup/crates.io was blocked). Run `cargo build && cargo test` as the
-//! first real step — see README.md for the dependency-version snag to
-//! expect on that first build.
+//! Builds and tests pass (verified 2026-08-14, see README.md), and as of
+//! Milestone 2 the object model + wire encoding have been exercised over a
+//! real BLE link between two physical iOS devices, not just in-process
+//! (see `apps/ios/Transport/GhostNetBLETransport.swift` and
+//! `docs/bitchat-lift-plan.md`).
 
 uniffi::setup_scaffolding!();
 
 use rand::rngs::OsRng;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -47,7 +47,13 @@ pub struct Identity {
 /// A signed, immutable social object — the only unit of synchronization.
 /// Never model a post as a mutable row: a reaction is a new object
 /// referencing another object's id, not an update to it.
-#[derive(Debug, Clone, uniffi::Record)]
+///
+/// `Serialize`/`Deserialize` here are for the *wire* encoding
+/// (`encode_object`/`decode_object` below) — the full record, including
+/// `id`/`signature_hex`, as sent between peers over a transport like BLE.
+/// Distinct from `CanonicalFields`, which excludes `id`/`signature_hex`
+/// because those are derived from it, not inputs to it.
+#[derive(Debug, Clone, Serialize, Deserialize, uniffi::Record)]
 pub struct SignedObjectRecord {
     pub id: String,
     pub object_type: String,
@@ -90,6 +96,33 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before 1970")
         .as_secs() as i64
+}
+
+/// CBOR-encodes a full `SignedObjectRecord` (including `id`/`signature_hex`)
+/// for transport between peers — e.g. over BLE. This is the wire format a
+/// transport layer sends as opaque bytes; it does not itself validate
+/// anything. Callers on the receiving end must still round-trip through
+/// `decode_object` and `GhostNetCore::ingest_object`, which re-derives the
+/// hash and verifies the signature before trusting the result — the
+/// transport layer only moves bytes, per CLAUDE.md's platform-ownership
+/// split.
+#[uniffi::export]
+pub fn encode_object(record: SignedObjectRecord) -> Result<Vec<u8>, GhostNetError> {
+    let mut buf = Vec::new();
+    ciborium::ser::into_writer(&record, &mut buf)
+        .map_err(|e| GhostNetError::InvalidObject(format!("wire encoding failed: {e}")))?;
+    Ok(buf)
+}
+
+/// Inverse of `encode_object`. Does not verify the signature or content
+/// hash — malformed CBOR is rejected here, but a well-formed, tampered
+/// record decodes successfully and is only caught by
+/// `GhostNetCore::ingest_object`'s `verify_record` call. Never treat a
+/// successful `decode_object` as validation.
+#[uniffi::export]
+pub fn decode_object(bytes: Vec<u8>) -> Result<SignedObjectRecord, GhostNetError> {
+    ciborium::de::from_reader(bytes.as_slice())
+        .map_err(|e| GhostNetError::InvalidObject(format!("wire decoding failed: {e}")))
 }
 
 /// The shared core. One instance per local SQLite database (in practice,
@@ -464,5 +497,64 @@ mod tests {
         let stored = core_b.ingest_object(record).unwrap();
         assert!(!stored);
         assert!(core_b.feed("ghost-1".into()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn wire_encode_decode_roundtrips() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let record = core
+            .create_object("post".into(), "ghost-1".into(), "over the air".into(), None)
+            .unwrap();
+
+        let bytes = encode_object(record.clone()).unwrap();
+        let decoded = decode_object(bytes).unwrap();
+
+        assert_eq!(decoded.id, record.id);
+        assert_eq!(decoded.payload, record.payload);
+        assert_eq!(decoded.signature_hex, record.signature_hex);
+    }
+
+    #[test]
+    fn decoded_wire_object_still_ingests_and_verifies() {
+        // Proves the full loop a transport layer relies on: encode on the
+        // sender, decode on the receiver, then ingest_object still does real
+        // signature verification — decode_object itself proves nothing.
+        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let record = core_a
+            .create_object("post".into(), "ghost-1".into(), "via BLE".into(), None)
+            .unwrap();
+
+        let bytes = encode_object(record).unwrap();
+        let decoded = decode_object(bytes).unwrap();
+
+        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        let stored = core_b.ingest_object(decoded).unwrap();
+        assert!(stored);
+        assert_eq!(core_b.feed("ghost-1".into()).unwrap()[0].payload, "via BLE");
+    }
+
+    #[test]
+    fn tampered_bytes_decode_but_fail_ingest() {
+        // decode_object only checks CBOR well-formedness, not authenticity —
+        // this proves ingest_object is still the real gate even when the
+        // tampering happens after the wire hop, not before it (see
+        // tampered_payload_fails_ingest for the pre-encode case).
+        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let record = core_a
+            .create_object("post".into(), "ghost-1".into(), "original".into(), None)
+            .unwrap();
+        let bytes = encode_object(record).unwrap();
+
+        let mut decoded = decode_object(bytes).unwrap();
+        decoded.payload = "tampered after decode".into();
+
+        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        assert!(core_b.ingest_object(decoded).is_err());
+    }
+
+    #[test]
+    fn decode_object_rejects_garbage_bytes() {
+        let result = decode_object(vec![0xFF, 0x00, 0x01, 0x02]);
+        assert!(result.is_err(), "malformed CBOR must not decode into a record");
     }
 }

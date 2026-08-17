@@ -1,13 +1,16 @@
 import SwiftUI
 
-/// Phase 1 vertical-slice screen. Deliberately not a feed UI yet — it only
+/// Phase 1-2 vertical-slice screen. Deliberately not a feed UI yet — it
 /// proves that Swift can create and list signed objects through the Rust
-/// core. See CLAUDE.md for the current milestone's acceptance criteria.
+/// core (Milestone 1) and now exchange them with nearby peers over BLE
+/// (Milestone 2). See CLAUDE.md for the current milestone's acceptance
+/// criteria.
 struct ContentView: View {
     @State private var store: GhostNetStore?
     @State private var objects: [GhostNetObject] = []
     @State private var draftText: String = ""
     @State private var errorMessage: String?
+    @State private var connectedPeerCount: Int = 0
 
     private let ghostScope = "local-debug-ghost"
 
@@ -20,6 +23,11 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+
+                    Text("Nearby peers: \(connectedPeerCount)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("peerCountLabel")
                 }
 
                 if let errorMessage {
@@ -55,7 +63,14 @@ struct ContentView: View {
 
     private func setUp() {
         do {
-            let store = try GhostNetStore.open()
+            let store = try GhostNetStore.open(ghostScope: ghostScope, transport: GhostNetBLETransport())
+            store.onObjectsChanged = { [weak store] in
+                guard let store else { return }
+                refreshFeed(using: store)
+            }
+            store.onPeerCountChanged = { count in
+                connectedPeerCount = count
+            }
             self.store = store
             refreshFeed(using: store)
         } catch {
