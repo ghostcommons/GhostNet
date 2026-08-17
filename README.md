@@ -2,7 +2,7 @@
 
 An ephemeral, decentralized social platform formed by physical crowds. See `docs/GhostNet_Concept.md` for the product thesis and `docs/GhostNet_Implementation.md` for the technical plan.
 
-**Status:** iOS-only. Milestones 1 (Rust core + SwiftUI shell, local create/persist) and 2 (single-hop BLE object exchange) are both done and verified on real hardware (iPhone + iPad). Next up is Milestone 2.5 (Noise Protocol encryption for the BLE link, deferred from Milestone 2's scope). See `docs/first-claude-code-task.md` for the original Milestone 1 task framing (now historical) and `docs/bitchat-lift-plan.md` for how Milestone 2 actually went, including its 2026-08-17 addendum.
+**Status:** iOS-only. Milestones 1 (Rust core + SwiftUI shell, local create/persist), 2 (single-hop BLE object exchange), and 2.5 (Noise Protocol encryption for the BLE link) are all done and verified on real hardware (iPhone + iPad). See `docs/first-claude-code-task.md` for the original Milestone 1 task framing (now historical) and `docs/bitchat-lift-plan.md` for how Milestones 2 and 2.5 actually went, including their 2026-08-17 addenda.
 
 ## Layout
 
@@ -10,7 +10,7 @@ An ephemeral, decentralized social platform formed by physical crowds. See `docs
 ghostnet/
 ├── CLAUDE.md                      # agent operating instructions — read this first
 ├── crates/ghostnet-core/          # shared Rust core: objects, identity, TTL, SQLite — builds, tests pass
-├── apps/ios/                      # SwiftUI shell + BLE transport (single-hop, no Noise yet)
+├── apps/ios/                      # SwiftUI shell + BLE transport (single-hop, Noise-encrypted)
 ├── docs/                          # concept + implementation docs, bitchat lift plan, first task
 ├── protocol/spec/                 # wire format notes (placeholder)
 ├── tools/                         # ghost-inspector, network-simulator (not started)

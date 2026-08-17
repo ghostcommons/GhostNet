@@ -4,11 +4,11 @@ Read `docs/GhostNet_Concept.md` and `docs/GhostNet_Implementation.md` before mak
 
 ## Current phase
 
-**iOS-only, Phase 2.5 (encrypted BLE links).** No Android work yet. No Rust cross-compilation for Android yet.
+**iOS-only, Phase 3 (text social layer).** No Android work yet. No Rust cross-compilation for Android yet.
 
-Phase 1 (core skeleton: Rust core validates/stores an object → SQLite → SwiftUI renders it) and Phase 2 (BLE discovery → real-device object exchange, single-hop, no relay) are both done — verified on real hardware (Phase 1: 2026-08-14; Phase 2: 2026-08-17, iPhone + iPad). See `README.md` and `apps/ios/README.md` for current, maintained status — don't rely on this file for milestone tracking, it goes stale.
+Phase 1 (core skeleton: Rust core validates/stores an object → SQLite → SwiftUI renders it) and Phase 2 (BLE discovery → real-device object exchange, single-hop, no relay, Noise-encrypted) are both done — verified on real hardware (Phase 1: 2026-08-14; Phase 2: 2026-08-17, iPhone + iPad, including the Noise encryption pass). See `README.md` and `apps/ios/README.md` for current, maintained status — don't rely on this file for milestone tracking, it goes stale.
 
-The current goal is Noise Protocol encryption for the Phase 2 BLE link (deferred from Phase 2's scope). Not a feed, not ranking, not media, not multi-hop relay yet.
+The current goal is Phase 3, per `docs/GhostNet_Implementation.md`'s phase table: posts, comments, reactions, ephemeral pseudonyms, TTL, local feed. Not media, not multi-hop relay yet.
 
 ## Non-negotiable invariants
 

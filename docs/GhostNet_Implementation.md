@@ -106,7 +106,7 @@ Unchanged from the original spec — not re-derived here. See the phase table be
 | Phase 0 — Transport decision | Adapt bitchat's BLE mesh stack instead of a from-scratch spike (see lift plan) — done |
 | Phase 1 — Core skeleton | Rust object model, identity, SQLite, UniFFI bindings, minimal SwiftUI shell that can create/ingest/list objects — done, verified 2026-08-14 |
 | Phase 2 — One Ghost | BLE-discovered peers exchange objects through the Rust core on real iPhones — done, verified 2026-08-17 on iPhone+iPad (single-hop, no Noise encryption yet) |
-| Phase 2.5 — Encrypted links (current) | Noise Protocol sessions over the Milestone 2 BLE transport, deferred from Milestone 2's scope |
+| Phase 2.5 — Encrypted links | Noise Protocol sessions over the Milestone 2 BLE transport, deferred from Milestone 2's scope — done, verified 2026-08-17 on iPhone+iPad |
 | Phase 3 — Text social layer | Posts, comments, reactions, ephemeral pseudonyms, TTL, local feed |
 | Phase 4 — Images | Thumbnail + preview manifests, peer retrieval, caching |
 | Phase 5 — Reconciliation | Split devices into groups, reunite, reconcile |

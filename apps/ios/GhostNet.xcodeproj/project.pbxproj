@@ -9,19 +9,27 @@
 /* Begin PBXBuildFile section */
 		0F2F3206A64528947547BD5A /* GhostNetFragment.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2FED2CF7DFDA494EACB85F4 /* GhostNetFragment.swift */; };
 		164627EEB4FBC55537320426 /* GhostNetTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5BCBE0DE0FF9ED606F9B6E8 /* GhostNetTransport.swift */; };
+		16B0CB66983513105E828448 /* GhostNetNoiseSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD9BD857BBD04FA123D516A9 /* GhostNetNoiseSessionTests.swift */; };
 		422B88B845EA18B263AAA3B0 /* ghostnet_core.swift in Sources */ = {isa = PBXBuildFile; fileRef = 616FA5E7C13ECC71AC07FF26 /* ghostnet_core.swift */; };
 		4F62A7463AAAB30F3BC151EC /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9FE5C62316D5A9DB0394B8D /* ContentView.swift */; };
 		50C5121596C598D467BCEA17 /* GhostNetConnectionSchedulerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F49A51F3900F7584D95E6D8A /* GhostNetConnectionSchedulerTests.swift */; };
 		5F504CABC9F46BC0360EB9FD /* GhostNetUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECC190CF413C00B332E14F23 /* GhostNetUITests.swift */; };
 		742ACC8E8F5740ABF9B701BE /* GhostNetCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 445097BB640355CF04816AC6 /* GhostNetCoreBridge.swift */; };
+		8429B52977DF5F33E9366226 /* GhostNetNoiseSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = F264EA6DDBCBB22BCDC3BC4E /* GhostNetNoiseSession.swift */; };
 		86BC9FFB96A27C302014B581 /* GhostNetFragmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05B7179E971ECEA9463A79FF /* GhostNetFragmentTests.swift */; };
 		8C53A340FE73E0BBAEBB07AE /* GhostNetScanDutyPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C1D49A0B32B5D7714A90C09 /* GhostNetScanDutyPolicyTests.swift */; };
 		9384660CCCCD08442C753853 /* GhostNetScanDutyPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BAE9CB66D8C90B06B6D34BE /* GhostNetScanDutyPolicy.swift */; };
 		98091DEF0D57FD05ABAE500A /* GhostNetCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7E5E10685D3415CCE0271749 /* GhostNetCore.xcframework */; };
+		9F685545C3FF496B66709A7C /* GhostNetNoiseSessionManagerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0F01C3B8D9E5B0EF8F76F6E7 /* GhostNetNoiseSessionManagerTests.swift */; };
 		9F6B59EA72AD7CCE7BA46526 /* GhostNetConnectionScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4EFEA081AC2967015CC87C3E /* GhostNetConnectionScheduler.swift */; };
 		A5AFB56A5141A518356A8FE4 /* GhostNetPeerRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85E54994EA48614761DD41F4 /* GhostNetPeerRegistry.swift */; };
+		A7CED8C3188B376CDEBF3B56 /* GhostNetNoiseFrameTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15863B93E6B0B355A1BEF8B4 /* GhostNetNoiseFrameTests.swift */; };
+		AEB1A2D48092CEE46D736DE5 /* GhostNetNoiseFrame.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85B61D587815300CE2C3B28B /* GhostNetNoiseFrame.swift */; };
+		CA1A2520A0026ED2BEE08BF9 /* GhostNetNoiseSessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4E10566640C3E953533F7DD /* GhostNetNoiseSessionManager.swift */; };
 		D89834A305763CDF41DC64AC /* GhostNetBLETransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 143B28FC84EB1A8348258085 /* GhostNetBLETransport.swift */; };
+		E17C4E1AEBA97D4415B275B3 /* GhostNetNoiseProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8BC6B34F7C02743E5EF05D1 /* GhostNetNoiseProtocol.swift */; };
 		F41E526A28EA8039BE02228C /* GhostNetApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB0C75321BCF4C6B4B23AC17 /* GhostNetApp.swift */; };
+		FABA75BB5BC5DB03E276C39A /* GhostNetNoiseProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B20CD79E3298BD4C07BE0D8 /* GhostNetNoiseProtocolTests.swift */; };
 		FD73205F7C260490E226253E /* GhostNetPeerRegistryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05F4AB38E501F81EC38C5FD7 /* GhostNetPeerRegistryTests.swift */; };
 /* End PBXBuildFile section */
 
@@ -45,7 +53,9 @@
 /* Begin PBXFileReference section */
 		05B7179E971ECEA9463A79FF /* GhostNetFragmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetFragmentTests.swift; sourceTree = "<group>"; };
 		05F4AB38E501F81EC38C5FD7 /* GhostNetPeerRegistryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetPeerRegistryTests.swift; sourceTree = "<group>"; };
+		0F01C3B8D9E5B0EF8F76F6E7 /* GhostNetNoiseSessionManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetNoiseSessionManagerTests.swift; sourceTree = "<group>"; };
 		143B28FC84EB1A8348258085 /* GhostNetBLETransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetBLETransport.swift; sourceTree = "<group>"; };
+		15863B93E6B0B355A1BEF8B4 /* GhostNetNoiseFrameTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetNoiseFrameTests.swift; sourceTree = "<group>"; };
 		28186379756D466ABDE1C041 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		2B6E590680A13B5B92477A54 /* GhostNetTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = GhostNetTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		3C9001D9C4F91116BD766A05 /* GhostNetUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = GhostNetUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -54,15 +64,21 @@
 		4EFEA081AC2967015CC87C3E /* GhostNetConnectionScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetConnectionScheduler.swift; sourceTree = "<group>"; };
 		616FA5E7C13ECC71AC07FF26 /* ghostnet_core.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ghostnet_core.swift; sourceTree = "<group>"; };
 		7E5E10685D3415CCE0271749 /* GhostNetCore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = GhostNetCore.xcframework; sourceTree = "<group>"; };
+		85B61D587815300CE2C3B28B /* GhostNetNoiseFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetNoiseFrame.swift; sourceTree = "<group>"; };
 		85E54994EA48614761DD41F4 /* GhostNetPeerRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetPeerRegistry.swift; sourceTree = "<group>"; };
+		9B20CD79E3298BD4C07BE0D8 /* GhostNetNoiseProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetNoiseProtocolTests.swift; sourceTree = "<group>"; };
 		9BAE9CB66D8C90B06B6D34BE /* GhostNetScanDutyPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetScanDutyPolicy.swift; sourceTree = "<group>"; };
+		A4E10566640C3E953533F7DD /* GhostNetNoiseSessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetNoiseSessionManager.swift; sourceTree = "<group>"; };
+		AD9BD857BBD04FA123D516A9 /* GhostNetNoiseSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetNoiseSessionTests.swift; sourceTree = "<group>"; };
 		B2FED2CF7DFDA494EACB85F4 /* GhostNetFragment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetFragment.swift; sourceTree = "<group>"; };
 		C2D0D937D50C8769B6C48CEE /* GhostNet.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = GhostNet.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C5BCBE0DE0FF9ED606F9B6E8 /* GhostNetTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetTransport.swift; sourceTree = "<group>"; };
 		C9FE5C62316D5A9DB0394B8D /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		EB0C75321BCF4C6B4B23AC17 /* GhostNetApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetApp.swift; sourceTree = "<group>"; };
 		ECC190CF413C00B332E14F23 /* GhostNetUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetUITests.swift; sourceTree = "<group>"; };
+		F264EA6DDBCBB22BCDC3BC4E /* GhostNetNoiseSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetNoiseSession.swift; sourceTree = "<group>"; };
 		F49A51F3900F7584D95E6D8A /* GhostNetConnectionSchedulerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetConnectionSchedulerTests.swift; sourceTree = "<group>"; };
+		F8BC6B34F7C02743E5EF05D1 /* GhostNetNoiseProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhostNetNoiseProtocol.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -110,6 +126,10 @@
 				143B28FC84EB1A8348258085 /* GhostNetBLETransport.swift */,
 				4EFEA081AC2967015CC87C3E /* GhostNetConnectionScheduler.swift */,
 				B2FED2CF7DFDA494EACB85F4 /* GhostNetFragment.swift */,
+				85B61D587815300CE2C3B28B /* GhostNetNoiseFrame.swift */,
+				F8BC6B34F7C02743E5EF05D1 /* GhostNetNoiseProtocol.swift */,
+				F264EA6DDBCBB22BCDC3BC4E /* GhostNetNoiseSession.swift */,
+				A4E10566640C3E953533F7DD /* GhostNetNoiseSessionManager.swift */,
 				85E54994EA48614761DD41F4 /* GhostNetPeerRegistry.swift */,
 				9BAE9CB66D8C90B06B6D34BE /* GhostNetScanDutyPolicy.swift */,
 				C5BCBE0DE0FF9ED606F9B6E8 /* GhostNetTransport.swift */,
@@ -143,6 +163,10 @@
 			children = (
 				F49A51F3900F7584D95E6D8A /* GhostNetConnectionSchedulerTests.swift */,
 				05B7179E971ECEA9463A79FF /* GhostNetFragmentTests.swift */,
+				15863B93E6B0B355A1BEF8B4 /* GhostNetNoiseFrameTests.swift */,
+				9B20CD79E3298BD4C07BE0D8 /* GhostNetNoiseProtocolTests.swift */,
+				0F01C3B8D9E5B0EF8F76F6E7 /* GhostNetNoiseSessionManagerTests.swift */,
+				AD9BD857BBD04FA123D516A9 /* GhostNetNoiseSessionTests.swift */,
 				05F4AB38E501F81EC38C5FD7 /* GhostNetPeerRegistryTests.swift */,
 				4C1D49A0B32B5D7714A90C09 /* GhostNetScanDutyPolicyTests.swift */,
 			);
@@ -265,6 +289,10 @@
 				9F6B59EA72AD7CCE7BA46526 /* GhostNetConnectionScheduler.swift in Sources */,
 				742ACC8E8F5740ABF9B701BE /* GhostNetCoreBridge.swift in Sources */,
 				0F2F3206A64528947547BD5A /* GhostNetFragment.swift in Sources */,
+				AEB1A2D48092CEE46D736DE5 /* GhostNetNoiseFrame.swift in Sources */,
+				E17C4E1AEBA97D4415B275B3 /* GhostNetNoiseProtocol.swift in Sources */,
+				8429B52977DF5F33E9366226 /* GhostNetNoiseSession.swift in Sources */,
+				CA1A2520A0026ED2BEE08BF9 /* GhostNetNoiseSessionManager.swift in Sources */,
 				A5AFB56A5141A518356A8FE4 /* GhostNetPeerRegistry.swift in Sources */,
 				9384660CCCCD08442C753853 /* GhostNetScanDutyPolicy.swift in Sources */,
 				164627EEB4FBC55537320426 /* GhostNetTransport.swift in Sources */,
@@ -278,6 +306,10 @@
 			files = (
 				50C5121596C598D467BCEA17 /* GhostNetConnectionSchedulerTests.swift in Sources */,
 				86BC9FFB96A27C302014B581 /* GhostNetFragmentTests.swift in Sources */,
+				A7CED8C3188B376CDEBF3B56 /* GhostNetNoiseFrameTests.swift in Sources */,
+				FABA75BB5BC5DB03E276C39A /* GhostNetNoiseProtocolTests.swift in Sources */,
+				9F685545C3FF496B66709A7C /* GhostNetNoiseSessionManagerTests.swift in Sources */,
+				16B0CB66983513105E828448 /* GhostNetNoiseSessionTests.swift in Sources */,
 				FD73205F7C260490E226253E /* GhostNetPeerRegistryTests.swift in Sources */,
 				8C53A340FE73E0BBAEBB07AE /* GhostNetScanDutyPolicyTests.swift in Sources */,
 			);

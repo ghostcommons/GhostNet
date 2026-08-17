@@ -14,10 +14,6 @@ import CoreBluetooth
 //
 // Scope (Milestone 2, see CLAUDE.md / docs/bitchat-lift-plan.md):
 // - Single-hop only. No relay/fanout/multi-hop routing.
-// - No Noise encryption yet (deferred to Milestone 2.5 — link is plaintext
-//   at the BLE layer; object authenticity still comes from ghostnet-core's
-//   signature verification in ingest_object, which does not depend on
-//   transport encryption).
 // - No announce/capability handshake. Peer discovery is purely a BLE
 //   connect/subscribe event; there is no GhostNet-level identity exchange
 //   yet, so `peerID` here is a transport-session handle (the CBPeripheral/
@@ -27,17 +23,62 @@ import CoreBluetooth
 //   milestone's 2-device foreground test; duty-cycling is real future work
 //   for concept doc §17, not required for the exit bar.
 //
-// REAL-DEVICE TEST: confirmed working 2026-08-17 on an iPhone + an iPad,
-// Bluetooth only (cellular/Wi-Fi off). Peer discovery took a few seconds to
-// show 1 nearby peer on each device, then a post created on either device
-// appeared correctly on the other — matching content and order. That
-// confirms discovery, connect, GATT write/notify, fragment/reassembly, and
-// backpressure handling (`canSendWriteWithoutResponse`/
-// `peripheralManagerIsReady`) all work for the 2-device, single-session
-// case this test covered. NOT covered by this test, so still unverified:
-// reconnect/re-discovery after a drop, 3+ devices at once, and — see below —
-// whether the identifier question this file previously flagged as open was
-// actually resolved or just didn't come up.
+// Milestone 2.5 (2026-08-17) added Noise XX encryption on top of the above
+// — see GhostNetNoiseProtocol.swift/GhostNetNoiseSession.swift/
+// GhostNetNoiseSessionManager.swift and docs/bitchat-lift-plan.md's M2.5
+// addendum. Every link now does a handshake immediately after connecting;
+// once established, ALL object bytes to that peer are Noise-encrypted —
+// Milestone 2's plaintext-at-BLE-layer behavior is gone entirely, not
+// optional. Object bytes queued for a peer mid-handshake wait
+// (`pendingPlaintextSendsByPeerID`) rather than falling back to plaintext.
+// Handshake initiation uses a deterministic rule instead of bitchat's
+// collision-recovery machinery: whichever side dialed the connection as
+// BLE *central* is the Noise *initiator*; the *peripheral* side is always
+// the *responder*. See GhostNetNoiseSessionManager.swift's header for why
+// this can't race even given this file's still-open central/peripheral
+// identifier question below (short version: peerID keys and their
+// central/peripheral role are always evaluated per-local-device, never
+// requiring cross-device agreement, so there's nothing to collide over).
+//
+// A real gap, not silently dropped: Milestone 2.5 does not implement
+// automatic rekeying or re-handshake after a session hits its message/age
+// limit (GhostNetNoiseSessionLimits) — encrypt/decrypt just start throwing
+// past that point. Acceptable for a short demo, not for a long-running
+// session. Encryption is also only as strong as this file's peer link
+// tracking — the still-open identifier question below means a peer could
+// in principle end up with two independent, redundant Noise sessions
+// (one per link direction) rather than one; harmless for correctness
+// (ghostnet-core dedupes by content-hash regardless of which session
+// decrypted the bytes) but worth resolving eventually.
+//
+// VERIFIED ON HARDWARE 2026-08-17: Milestone 2.5's encryption path
+// (handshake initiation, frame routing, encrypt/decrypt of object bytes)
+// was run on a real iPhone + iPad, Bluetooth only (cellular/Wi-Fi off).
+// Confirmed via temporary debug logging (since removed) that dumped raw
+// bytes at the sender's pre-encrypt/post-encrypt boundary and the
+// receiver's pre-decrypt/post-decrypt boundary: plaintext showed legible
+// CBOR (field names, object_type, author_public_key_hex) while ciphertext
+// showed no such structure and no readable substrings; ciphertext was
+// exactly 20 bytes larger than plaintext each way, matching
+// GhostNetNoiseSessionLimits.transportCiphertextOverhead (4-byte nonce +
+// 16-byte Poly1305 tag); every message decrypted cleanly on both sides,
+// no decrypt failures. Unit tests (GhostNetNoiseProtocolTests,
+// GhostNetNoiseSessionTests, GhostNetNoiseSessionManagerTests) cover the
+// cryptographic and session-lifecycle logic in isolation; this test is what
+// additionally confirms the CoreBluetooth wiring in this file drives that
+// logic correctly end to end, not just that it type-checks against it.
+//
+// Milestone 2 real-device test (still accurate for everything it covered —
+// discovery, connect, GATT write/notify, fragmentation, backpressure —
+// since none of that changed in 2.5, only what rides on top of it did):
+// confirmed working 2026-08-17 on an iPhone + an iPad, Bluetooth only
+// (cellular/Wi-Fi off). Peer discovery took a few seconds to show 1 nearby
+// peer on each device, then a post created on either device appeared
+// correctly on the other — matching content and order. NOT covered by that
+// test, or by the M2.5 encryption test above (same two devices, same
+// session): reconnect/re-discovery after a drop, 3+ devices at once, and —
+// see below — whether the identifier question this file previously flagged
+// as open was actually resolved or just didn't come up.
 //
 // Known open question, NOT resolved by the 2026-08-17 test: does a peer's
 // `CBPeripheral.identifier` (seen when we're central) match its
@@ -87,6 +128,11 @@ final class GhostNetBLETransport: NSObject, GhostNetTransport {
     private var connectingPeerIDs: Set<String> = []
     private var lastConnectionAttemptByPeerID: [String: Date] = [:]
 
+    private var noiseSessionManager = GhostNetNoiseSessionManager()
+    /// Object bytes queued for a peer whose Noise session isn't established
+    /// yet — flushed (encrypted and sent) once the handshake completes.
+    private var pendingPlaintextSendsByPeerID: [String: [Data]] = [:]
+
     private var started = false
 
     override init() {
@@ -116,38 +162,69 @@ final class GhostNetBLETransport: NSObject, GhostNetTransport {
 
         registry = GhostNetPeerRegistry()
         inboundAssemblyByPeerID.removeAll()
+
+        noiseSessionManager = GhostNetNoiseSessionManager()
+        pendingPlaintextSendsByPeerID.removeAll()
     }
 
     func currentPeers() -> [GhostNetPeerSnapshot] {
         registry.snapshots()
     }
 
+    /// Public entry point: `objectBytes` here is always plaintext — this
+    /// class is the only place that knows about Noise framing/encryption.
     func send(objectBytes: Data, to peerID: String?) {
+        let targets: [String]
         if let peerID {
-            sendDirected(objectBytes, to: peerID)
+            targets = [peerID]
         } else {
-            broadcast(objectBytes)
+            targets = Array(Set(connectedPeripheralsByPeerID.keys).union(subscribedCentralsByPeerID.keys))
+        }
+        for target in targets {
+            sendObjectBytes(objectBytes, to: target)
         }
     }
 
-    private func broadcast(_ payload: Data) {
-        for peerID in connectedPeripheralsByPeerID.keys {
-            sendDirected(payload, to: peerID)
+    /// Encrypts and sends if the peer's session is established; otherwise
+    /// queues the plaintext to flush once the handshake completes. Never
+    /// falls back to sending plaintext over the wire.
+    private func sendObjectBytes(_ payload: Data, to peerID: String) {
+        guard noiseSessionManager.isEstablished(for: peerID) else {
+            pendingPlaintextSendsByPeerID[peerID, default: []].append(payload)
+            return
         }
-        if !subscribedCentralsByPeerID.isEmpty {
-            sendViaNotify(payload, to: nil)
+        guard let encrypted = try? noiseSessionManager.encrypt(payload, for: peerID) else { return }
+        sendFramedBytes(GhostNetNoiseFrame.pack(.encryptedPayload, encrypted), to: peerID)
+    }
+
+    private func flushPendingPlaintextSends(to peerID: String) {
+        guard let pending = pendingPlaintextSendsByPeerID[peerID], !pending.isEmpty else { return }
+        pendingPlaintextSendsByPeerID[peerID] = []
+        for payload in pending {
+            sendObjectBytes(payload, to: peerID)
         }
     }
 
-    private func sendDirected(_ payload: Data, to peerID: String) {
+    private func initiateHandshakeIfNeeded(with peerID: String) {
+        guard let firstMessage = try? noiseSessionManager.createInitiatorSession(for: peerID) else { return }
+        sendFramedBytes(GhostNetNoiseFrame.pack(.handshake, firstMessage), to: peerID)
+    }
+
+    /// Fragments already-framed bytes (handshake or encrypted-payload) and
+    /// routes them to whichever link direction is live for this peer.
+    /// Always directed — unlike Milestone 2, there is no single-call
+    /// broadcast-to-all-subscribers path anymore, because each peer has
+    /// its own Noise session and therefore its own distinct ciphertext for
+    /// the same logical message.
+    private func sendFramedBytes(_ framedBytes: Data, to peerID: String) {
         if let peripheral = connectedPeripheralsByPeerID[peerID],
            let characteristic = writeCharacteristicByPeerID[peerID] {
             let chunkSize = max(20, peripheral.maximumWriteValueLength(for: .withoutResponse) - GhostNetFragmentHeader.headerLength)
-            let fragments = GhostNetOutboundFragmentPlanner.plan(payload, maxChunkSize: chunkSize)
+            let fragments = GhostNetOutboundFragmentPlanner.plan(framedBytes, maxChunkSize: chunkSize)
             outboundWriteQueueByPeerID[peerID, default: []].append(contentsOf: fragments)
             flushWriteQueue(for: peerID, peripheral: peripheral, characteristic: characteristic)
         } else if subscribedCentralsByPeerID[peerID] != nil {
-            sendViaNotify(payload, to: peerID)
+            sendViaNotify(framedBytes, to: peerID)
         }
     }
 
@@ -159,17 +236,10 @@ final class GhostNetBLETransport: NSObject, GhostNetTransport {
         }
     }
 
-    private func sendViaNotify(_ payload: Data, to peerID: String?) {
-        let central = peerID.flatMap { subscribedCentralsByPeerID[$0] }
-        let chunkSize: Int
-        if let central {
-            chunkSize = max(20, central.maximumUpdateValueLength - GhostNetFragmentHeader.headerLength)
-        } else {
-            // Broadcasting to all subscribers with potentially different
-            // negotiated MTUs — use the smallest to stay safe for everyone.
-            chunkSize = max(20, (subscribedCentralsByPeerID.values.map(\.maximumUpdateValueLength).min() ?? 182) - GhostNetFragmentHeader.headerLength)
-        }
-        let fragments = GhostNetOutboundFragmentPlanner.plan(payload, maxChunkSize: chunkSize)
+    private func sendViaNotify(_ framedBytes: Data, to peerID: String) {
+        guard let central = subscribedCentralsByPeerID[peerID] else { return }
+        let chunkSize = max(20, central.maximumUpdateValueLength - GhostNetFragmentHeader.headerLength)
+        let fragments = GhostNetOutboundFragmentPlanner.plan(framedBytes, maxChunkSize: chunkSize)
         outboundNotifyQueue.append(contentsOf: fragments.map { ($0, peerID) })
         flushNotifyQueue()
     }
@@ -177,15 +247,48 @@ final class GhostNetBLETransport: NSObject, GhostNetTransport {
     private func flushNotifyQueue() {
         guard let characteristic = mutableCharacteristic else { return }
         while let next = outboundNotifyQueue.first {
-            let targets = next.targetPeerID.flatMap { subscribedCentralsByPeerID[$0].map { [$0] } }
-            let didSend = peripheralManager.updateValue(next.fragment, for: characteristic, onSubscribedCentrals: targets)
+            guard let target = next.targetPeerID, let central = subscribedCentralsByPeerID[target] else {
+                outboundNotifyQueue.removeFirst()
+                continue
+            }
+            let didSend = peripheralManager.updateValue(next.fragment, for: characteristic, onSubscribedCentrals: [central])
             guard didSend else { return }
             outboundNotifyQueue.removeFirst()
         }
     }
 
-    private func handleReassembled(_ data: Data, from peerID: String) {
-        delegate?.didReceive(.objectBytesReceived(peerID: peerID, bytes: data))
+    private func handleReassembled(_ wireBytes: Data, from peerID: String) {
+        guard let (type, payload) = GhostNetNoiseFrame.unpack(wireBytes) else { return }
+        switch type {
+        case .handshake:
+            handleHandshakeFrame(payload, from: peerID)
+        case .encryptedPayload:
+            handleEncryptedPayloadFrame(payload, from: peerID)
+        }
+    }
+
+    private func handleHandshakeFrame(_ message: Data, from peerID: String) {
+        let response: Data?
+        do {
+            response = try noiseSessionManager.handleIncomingHandshakeMessage(from: peerID, message: message)
+        } catch {
+            // Malformed or out-of-sequence handshake message from a peer —
+            // drop it. A well-behaved peer's retry (or a fresh connection
+            // attempt) recovers; there's no collision-recovery machinery
+            // to invoke here (see this file's header).
+            return
+        }
+        if let response {
+            sendFramedBytes(GhostNetNoiseFrame.pack(.handshake, response), to: peerID)
+        }
+        if noiseSessionManager.isEstablished(for: peerID) {
+            flushPendingPlaintextSends(to: peerID)
+        }
+    }
+
+    private func handleEncryptedPayloadFrame(_ ciphertext: Data, from peerID: String) {
+        guard let plaintext = try? noiseSessionManager.decrypt(ciphertext, from: peerID) else { return }
+        delegate?.didReceive(.objectBytesReceived(peerID: peerID, bytes: plaintext))
     }
 
     private func handleInboundFragment(_ wireBytes: Data, from peerID: String) {
@@ -265,6 +368,13 @@ extension GhostNetBLETransport: CBCentralManagerDelegate {
         writeCharacteristicByPeerID.removeValue(forKey: peerID)
         outboundWriteQueueByPeerID.removeValue(forKey: peerID)
         registry.markCentralLinkDown(peerID)
+        // The Noise session (if any) belongs to this specific link — reset
+        // it on disconnect. Without this, a stale established/handshaking
+        // session would make `createInitiatorSession` throw
+        // `.sessionAlreadyExists` on reconnect, silently breaking the peer
+        // until app relaunch (see GhostNetNoiseSessionManager.swift).
+        noiseSessionManager.removeSession(for: peerID)
+        pendingPlaintextSendsByPeerID.removeValue(forKey: peerID)
         if !registry.isConnected(peerID) {
             delegate?.didReceive(.peerLost(peerID: peerID))
         }
@@ -291,6 +401,10 @@ extension GhostNetBLETransport: CBPeripheralDelegate {
         let peerID = peripheral.identifier.uuidString
         registry.markCentralLinkUp(peerID)
         delegate?.didReceive(.peerDiscovered(GhostNetPeerSnapshot(peerID: peerID, isConnected: true, lastSeen: Date())))
+        // We dialed this connection (we're BLE central on this link), so
+        // we're the Noise initiator — see this file's header for why this
+        // rule needs no collision handling.
+        initiateHandshakeIfNeeded(with: peerID)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
@@ -347,6 +461,8 @@ extension GhostNetBLETransport: CBPeripheralManagerDelegate {
         let peerID = central.identifier.uuidString
         subscribedCentralsByPeerID.removeValue(forKey: peerID)
         registry.markPeripheralLinkDown(peerID)
+        noiseSessionManager.removeSession(for: peerID)
+        pendingPlaintextSendsByPeerID.removeValue(forKey: peerID)
         if !registry.isConnected(peerID) {
             delegate?.didReceive(.peerLost(peerID: peerID))
         }
