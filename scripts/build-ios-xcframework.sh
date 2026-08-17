@@ -11,6 +11,15 @@
 # so the framework is ready for Milestone 2 (BLE, real-device-only), but
 # has only been exercised via the simulator slice so far.
 #
+# 2026-08-17: added IPHONEOS_DEPLOYMENT_TARGET (see below) after Xcode
+# warned at link time that the bundled-SQLite object file was built for a
+# newer iOS-simulator version than the app's 17.0 deployment target.
+# Confirmed fixed by inspecting the rebuilt sqlite3.o's LC_BUILD_VERSION
+# load command (`otool -l`, `minos 17.0`) and by a clean `xcodebuild build`
+# producing no such warning. Also confirmed the app now builds, launches,
+# and passes GhostNetUITests natively (TARGETED_DEVICE_FAMILY "1,2") on
+# both an iPhone 17 and an iPad (A16) simulator.
+#
 # Key detail: uniffi-bindgen writes ghostnet_core.swift, ghostnet_coreFFI.h,
 # and ghostnet_coreFFI.modulemap all into the same --out-dir. Passing that
 # whole directory to `xcodebuild -create-xcframework -headers` embeds the
@@ -25,6 +34,16 @@
 
 set -euo pipefail
 
+# Must match apps/ios/project.yml's `deploymentTarget.iOS`. Without this,
+# `cc`/libsqlite3-sys (bundled SQLite is a C compile, not a Rust one) has no
+# opinion on minimum iOS version and clang just embeds whatever the host
+# Xcode's default SDK version is (e.g. 26.5) into the object file's load
+# command. Xcode then warns at link time: "object file ... was built for
+# newer 'iOS-simulator' version (26.5) than being linked (17.0)" — harmless
+# in practice (26.5 > 17.0, so nothing is actually incompatible) but worth
+# silencing since a real version mismatch would produce the same warning.
+export IPHONEOS_DEPLOYMENT_TARGET=17.0
+
 CRATE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../crates/ghostnet-core" && pwd)"
 IOS_APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../apps/ios" && pwd)"
 WORKSPACE_TARGET_DIR="$(cd "$CRATE_DIR/../.." && pwd)/target"
@@ -34,10 +53,10 @@ cd "$CRATE_DIR"
 echo "==> Ensuring iOS Rust targets are installed"
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
-echo "==> Building for iOS device (arm64)"
+echo "==> Building for iOS device (arm64), min iOS $IPHONEOS_DEPLOYMENT_TARGET"
 cargo build --release --target aarch64-apple-ios
 
-echo "==> Building for iOS simulator (arm64)"
+echo "==> Building for iOS simulator (arm64), min iOS $IPHONEOS_DEPLOYMENT_TARGET"
 cargo build --release --target aarch64-apple-ios-sim
 
 echo "==> Generating Swift bindings"
