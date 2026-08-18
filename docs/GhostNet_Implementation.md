@@ -107,7 +107,7 @@ Unchanged from the original spec — not re-derived here. See the phase table be
 | Phase 1 — Core skeleton | Rust object model, identity, SQLite, UniFFI bindings, minimal SwiftUI shell that can create/ingest/list objects — done, verified 2026-08-14 |
 | Phase 2 — One Ghost | BLE-discovered peers exchange objects through the Rust core on real iPhones — done, verified 2026-08-17 on iPhone+iPad (single-hop, no Noise encryption yet) |
 | Phase 2.5 — Encrypted links | Noise Protocol sessions over the Milestone 2 BLE transport, deferred from Milestone 2's scope — done, verified 2026-08-17 on iPhone+iPad |
-| Phase 3 — Text social layer | Posts, comments, reactions, ephemeral pseudonyms, TTL, local feed — in progress; object references + mandatory/bounded TTL done 2026-08-18, rest not yet built. See README.md for current milestone-by-milestone status |
+| Phase 3 — Text social layer | Posts, comments, reactions, ephemeral pseudonyms, TTL, local feed — in progress; object references + mandatory/bounded TTL and comments + threaded local feed done 2026-08-18 (comments not yet verified on real hardware), reactions/pseudonyms/Ghost-membership/relay not yet built. See README.md for current milestone-by-milestone status |
 | Phase 4 — Images | Thumbnail + preview manifests, peer retrieval, caching |
 | Phase 5 — Reconciliation | Split devices into groups, reunite, reconcile |
 | Phase 6+ | Video, real Ghost split/merge behavior, product polish, Android |

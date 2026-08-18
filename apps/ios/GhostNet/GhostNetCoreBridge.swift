@@ -71,8 +71,7 @@ final class GhostNetStore: GhostNetTransportDelegate {
 
     /// `ttlSeconds` is required — every GhostNet object must expire (see
     /// docs/carry-ttl-scope-semantics.md), so there's no "no expiry" call
-    /// path anywhere in this bridge. `references` is threaded through for
-    /// Milestone 4 (comments) to use; posts always pass `nil`.
+    /// path anywhere in this bridge.
     func createTextPost(ghostScope: String, text: String, ttlSeconds: Int64) throws -> GhostNetObject {
         do {
             let record = try core.createObject(
@@ -85,9 +84,26 @@ final class GhostNetStore: GhostNetTransportDelegate {
         }
     }
 
-    func feed(ghostScope: String) throws -> [GhostNetObject] {
+    /// Milestone 4: `parentPostID` is required — a comment always
+    /// references what it's about (`GhostNetCore` clamps its TTL to the
+    /// parent's remaining lifetime and rejects the call if the parent
+    /// isn't locally known and unexpired; see ghostnet-core's
+    /// `create_object_rejects_reference_to_unknown_local_object`).
+    func createComment(ghostScope: String, text: String, ttlSeconds: Int64, parentPostID: String) throws -> GhostNetObject {
         do {
-            return try core.feed(ghostScope: ghostScope).map(GhostNetObject.init(record:))
+            let record = try core.createObject(
+                objectType: "comment", ghostScope: ghostScope, payload: text,
+                ttlSeconds: ttlSeconds, references: parentPostID)
+            broadcast(record)
+            return GhostNetObject(record: record)
+        } catch {
+            throw GhostNetStoreError.underlying(String(describing: error))
+        }
+    }
+
+    func feed(ghostScope: String) throws -> [GhostNetFeedPost] {
+        do {
+            return try core.feed(ghostScope: ghostScope).map(GhostNetFeedPost.init(feedPost:))
         } catch {
             throw GhostNetStoreError.underlying(String(describing: error))
         }
@@ -144,5 +160,38 @@ struct GhostNetObject: Identifiable {
         expiresAt = Date(timeIntervalSince1970: TimeInterval(record.expiresAt))
         ghostScope = record.ghostScope
         payload = record.payload
+    }
+}
+
+/// One node in a threaded comment reply tree, decoupled from the generated
+/// `CommentNode` the same way `GhostNetObject` decouples from
+/// `SignedObjectRecord`. `depth` (0 = direct reply to the post) drives
+/// indentation in `ContentView` — the tree is already flattened and
+/// ordered by `ghostnet-core`, nothing here walks it.
+struct GhostNetCommentNode: Identifiable {
+    let comment: GhostNetObject
+    let depth: Int
+
+    var id: String { comment.id }
+
+    init(node: CommentNode) {
+        comment = GhostNetObject(record: node.comment)
+        depth = Int(node.depth)
+    }
+}
+
+/// App-facing view of a `FeedPost` — a post with its comments already
+/// threaded. Reaction tallies aren't surfaced yet (always empty until
+/// Milestone 5 builds reactions) — left off this wrapper entirely rather
+/// than exposed as a permanently-empty array nothing reads.
+struct GhostNetFeedPost: Identifiable {
+    let post: GhostNetObject
+    let comments: [GhostNetCommentNode]
+
+    var id: String { post.id }
+
+    init(feedPost: FeedPost) {
+        post = GhostNetObject(record: feedPost.post)
+        comments = feedPost.comments.map(GhostNetCommentNode.init(node:))
     }
 }

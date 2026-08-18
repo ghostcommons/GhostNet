@@ -21,6 +21,14 @@
 //! parent's remaining lifetime at creation time. `PROTOCOL_VERSION` bumped
 //! to 2 because `references` and the now-required `expires_at` are both
 //! part of the signed canonical fields.
+//!
+//! Milestone 4 changed `feed()`'s return shape from a flat list to
+//! `Vec<FeedPost>` — each post with its comments already threaded and
+//! reaction tallies already aggregated (the latter unpopulated until
+//! Milestone 5 builds reactions). `FeedPost`/`CommentNode`/`ReactionTally`
+//! are read models only, never wire-encoded, so their shape can keep
+//! evolving without another `PROTOCOL_VERSION` bump — only
+//! `SignedObjectRecord` is sent over the wire.
 
 uniffi::setup_scaffolding!();
 
@@ -29,6 +37,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -123,6 +132,43 @@ struct CanonicalFields<'a> {
     ghost_scope: &'a str,
     payload: &'a str,
     references: Option<&'a str>,
+}
+
+/// Safety valve on comment-thread traversal, not a product limit — see
+/// `build_comment_thread`'s doc comment for why a traversal cycle is
+/// actually provably unreachable given today's data model, and why this
+/// cap (and the visited-set below) are kept anyway.
+const MAX_COMMENT_THREAD_DEPTH: u32 = 64;
+
+/// One node in a threaded comment reply tree, pre-order flattened rather
+/// than a recursive struct — UniFFI handles `Vec<Record>` cleanly across
+/// the FFI boundary; a self-referential record is a needless risk this
+/// doesn't need to take. `depth` is 0 for a direct reply to the post, 1
+/// for a reply to a depth-0 comment, and so on — Swift renders indentation
+/// from this rather than walking any tree itself.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct CommentNode {
+    pub comment: SignedObjectRecord,
+    pub depth: u32,
+}
+
+/// Aggregated reaction count for one reaction type on a post. Always empty
+/// until Milestone 5 builds reaction objects — the field exists now so
+/// Milestone 5 doesn't need another `feed()` shape change to add it.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ReactionTally {
+    pub reaction_type: String,
+    pub count: u32,
+}
+
+/// `feed()`'s per-post read model: the post itself, its comments already
+/// threaded, its reactions already tallied. None of this is wire-encoded —
+/// see the module doc comment.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FeedPost {
+    pub post: SignedObjectRecord,
+    pub comments: Vec<CommentNode>,
+    pub reactions: Vec<ReactionTally>,
 }
 
 fn canonical_bytes(f: &CanonicalFields) -> Result<Vec<u8>, GhostNetError> {
@@ -308,9 +354,13 @@ impl GhostNetCore {
         Ok(true)
     }
 
-    /// Local feed for a Ghost scope: non-expired objects, newest first.
-    /// No ranking beyond recency yet — that's a later milestone.
-    pub fn feed(&self, ghost_scope: String) -> Result<Vec<SignedObjectRecord>, GhostNetError> {
+    /// Local feed for a Ghost scope: non-expired top-level objects (those
+    /// with `references == None` — structural, not `object_type ==
+    /// "post"`, so a future top-level type like need/offer or poll isn't
+    /// hardcoded out), newest first, each with its comments already
+    /// threaded and reactions already tallied. No ranking beyond recency
+    /// yet — that's a later milestone.
+    pub fn feed(&self, ghost_scope: String) -> Result<Vec<FeedPost>, GhostNetError> {
         let state = self.inner.lock().expect("core mutex poisoned");
         let now = now_unix();
         let mut stmt = state
@@ -319,7 +369,7 @@ impl GhostNetCore {
                 "SELECT id, object_type, author_public_key_hex, created_at, expires_at, ghost_scope, payload, signature_hex, references_id
                  FROM objects
                  WHERE ghost_scope = ?1 AND expires_at > ?2
-                 ORDER BY created_at DESC",
+                 ORDER BY created_at ASC, id ASC",
             )
             .map_err(|e| GhostNetError::Storage(e.to_string()))?;
 
@@ -339,11 +389,39 @@ impl GhostNetCore {
             })
             .map_err(|e| GhostNetError::Storage(e.to_string()))?;
 
-        let mut out = Vec::new();
+        let mut all = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| GhostNetError::Storage(e.to_string()))?);
+            all.push(r.map_err(|e| GhostNetError::Storage(e.to_string()))?);
         }
-        Ok(out)
+
+        // Ascending fetch order means each parent's children land in this
+        // map already sorted by (created_at, id) — no separate sort needed
+        // when threading below. Only "comment" objects get threaded; a
+        // reaction/retraction (Milestone 5) or any other future type with
+        // `references` set is deliberately excluded here, not crashed on —
+        // Milestone 5 tallies those separately into `reactions`.
+        let mut comments_by_parent: HashMap<&str, Vec<&SignedObjectRecord>> = HashMap::new();
+        for r in &all {
+            if r.object_type == "comment" {
+                if let Some(parent) = &r.references {
+                    comments_by_parent.entry(parent.as_str()).or_default().push(r);
+                }
+            }
+        }
+
+        let mut posts: Vec<FeedPost> = all
+            .iter()
+            .filter(|r| r.references.is_none())
+            .map(|post| {
+                let mut comments = Vec::new();
+                let mut visited = HashSet::new();
+                build_comment_thread(&post.id, 0, &comments_by_parent, &mut visited, &mut comments);
+                FeedPost { post: post.clone(), comments, reactions: Vec::new() }
+            })
+            .collect();
+
+        posts.sort_by(|a, b| b.post.created_at.cmp(&a.post.created_at).then(b.post.id.cmp(&a.post.id)));
+        Ok(posts)
     }
 
     /// Delete expired objects. Call periodically (e.g. on app foreground).
@@ -422,6 +500,48 @@ fn create_object_at(
     };
     insert_record(&state.db, &record)?;
     Ok(record)
+}
+
+/// DFS pre-order over `comments_by_parent`, starting from `parent_id`,
+/// appending each comment found with its `depth`.
+///
+/// The `visited` cycle guard and `MAX_COMMENT_THREAD_DEPTH` cap are both
+/// defense-in-depth, not protection against a reachable bug: since
+/// `SignedObjectRecord.references` is a single, immutable, signed field
+/// fixed at creation, a comment can only ever be "the child of" the one
+/// parent its own `references` names. A node can't also be a descendant of
+/// itself, because that would require its `references` to simultaneously
+/// equal two different values. A traversal cycle reachable from a real
+/// post is therefore not constructible even by a malicious peer that
+/// bypasses `create_object`'s own local-existence check entirely (they can
+/// still forge a mutually-referencing pair of comments, but nothing in
+/// that pair can *also* point at a real post — the single `references`
+/// slot is already spent pointing at the other forged comment). Kept
+/// anyway as cheap insurance against a future data-model change (e.g.
+/// multi-target references) silently reintroducing the possibility —
+/// tested directly against a synthetic cyclic map in
+/// `comment_thread_cycle_guard_terminates`, since real `SignedObjectRecord`s
+/// can't actually construct one to test against.
+fn build_comment_thread<'a>(
+    parent_id: &str,
+    depth: u32,
+    comments_by_parent: &HashMap<&str, Vec<&'a SignedObjectRecord>>,
+    visited: &mut HashSet<String>,
+    out: &mut Vec<CommentNode>,
+) {
+    if depth >= MAX_COMMENT_THREAD_DEPTH {
+        return;
+    }
+    let Some(children) = comments_by_parent.get(parent_id) else {
+        return;
+    };
+    for child in children {
+        if !visited.insert(child.id.clone()) {
+            continue;
+        }
+        out.push(CommentNode { comment: (*child).clone(), depth });
+        build_comment_thread(&child.id, depth + 1, comments_by_parent, visited, out);
+    }
 }
 
 fn lookup_local_object(db: &Connection, id: &str) -> Result<Option<SignedObjectRecord>, GhostNetError> {
@@ -569,7 +689,8 @@ mod tests {
             .unwrap();
         let feed = core.feed("ghost-1".into()).unwrap();
         assert_eq!(feed.len(), 1);
-        assert_eq!(feed[0].payload, "hello ghost");
+        assert_eq!(feed[0].post.payload, "hello ghost");
+        assert!(feed[0].comments.is_empty());
     }
 
     #[test]
@@ -581,7 +702,7 @@ mod tests {
             .unwrap();
         let feed = core.feed("ghost-1".into()).unwrap();
         assert_eq!(feed.len(), 1);
-        assert_eq!(feed[0].payload, "in scope");
+        assert_eq!(feed[0].post.payload, "in scope");
     }
 
     #[test]
@@ -708,7 +829,7 @@ mod tests {
         let core_b = GhostNetCore::new(temp_db_path()).unwrap();
         let stored = core_b.ingest_object(decoded).unwrap();
         assert!(stored);
-        assert_eq!(core_b.feed("ghost-1".into()).unwrap()[0].payload, "via BLE");
+        assert_eq!(core_b.feed("ghost-1".into()).unwrap()[0].post.payload, "via BLE");
     }
 
     #[test]
@@ -981,8 +1102,163 @@ mod tests {
         let core = GhostNetCore::new(path).unwrap();
         let feed = core.feed("ghost-1".into()).unwrap();
         assert!(
-            feed.iter().all(|r| r.id != "legacy-1"),
+            feed.iter().all(|r| r.post.id != "legacy-1"),
             "pre-mandatory-TTL rows with no expiry must be cleaned up, not crash feed()"
+        );
+    }
+
+    #[test]
+    fn feed_threads_nested_replies_with_correct_depth() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let reply0 = core
+            .create_object("comment".into(), "ghost-1".into(), "depth0".into(), 60, Some(post.id.clone()))
+            .unwrap();
+        let reply1 = core
+            .create_object("comment".into(), "ghost-1".into(), "depth1".into(), 60, Some(reply0.id.clone()))
+            .unwrap();
+        core.create_object("comment".into(), "ghost-1".into(), "depth2".into(), 60, Some(reply1.id.clone()))
+            .unwrap();
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        let depths: Vec<_> = feed[0].comments.iter().map(|c| (c.comment.payload.clone(), c.depth)).collect();
+        assert_eq!(
+            depths,
+            vec![("depth0".to_string(), 0), ("depth1".to_string(), 1), ("depth2".to_string(), 2)],
+            "pre-order flattening must put a reply immediately after its parent, depth incrementing per level"
+        );
+    }
+
+    #[test]
+    fn feed_orders_sibling_comments_by_created_at() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let now = now_unix();
+        {
+            let state = core.inner.lock().unwrap();
+            create_object_at(&state, now, "comment".into(), "ghost-1".into(), "first".into(), 60, Some(post.id.clone())).unwrap();
+            create_object_at(&state, now + 1, "comment".into(), "ghost-1".into(), "second".into(), 60, Some(post.id.clone())).unwrap();
+            create_object_at(&state, now + 2, "comment".into(), "ghost-1".into(), "third".into(), 60, Some(post.id.clone())).unwrap();
+        }
+        let feed = core.feed("ghost-1".into()).unwrap();
+        let payloads: Vec<_> = feed[0].comments.iter().map(|c| c.comment.payload.clone()).collect();
+        assert_eq!(payloads, vec!["first", "second", "third"]);
+    }
+
+    #[test]
+    fn feed_thread_respects_max_comment_depth() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let mut parent_id = post.id.clone();
+        for i in 0..70 {
+            let reply = core
+                .create_object("comment".into(), "ghost-1".into(), format!("reply-{i}"), 60, Some(parent_id.clone()))
+                .unwrap();
+            parent_id = reply.id;
+        }
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert_eq!(
+            feed[0].comments.len(),
+            MAX_COMMENT_THREAD_DEPTH as usize,
+            "a reply chain deeper than the cap must be truncated, not crash or hang"
+        );
+        assert_eq!(feed[0].comments.last().unwrap().depth, MAX_COMMENT_THREAD_DEPTH - 1);
+    }
+
+    fn fake_comment_record(id: &str, references: &str) -> SignedObjectRecord {
+        SignedObjectRecord {
+            id: id.into(),
+            object_type: "comment".into(),
+            author_public_key_hex: "deadbeef".into(),
+            created_at: 0,
+            expires_at: i64::MAX,
+            ghost_scope: "ghost-1".into(),
+            payload: id.into(),
+            signature_hex: "00".into(),
+            references: Some(references.into()),
+        }
+    }
+
+    #[test]
+    fn comment_thread_cycle_guard_terminates() {
+        // Real SignedObjectRecords can't form a traversal cycle reachable
+        // from a post (see build_comment_thread's doc comment) — this
+        // constructs a synthetic adjacency map directly, bypassing that
+        // constraint, to prove the guard mechanism itself works rather
+        // than relying on the guarantee that it's never exercised.
+        let a = fake_comment_record("a", "post");
+        let b = fake_comment_record("b", "a");
+        let c = fake_comment_record("c", "b");
+
+        let mut map: HashMap<&str, Vec<&SignedObjectRecord>> = HashMap::new();
+        map.entry("post").or_default().push(&a);
+        map.entry("a").or_default().push(&b);
+        map.entry("b").or_default().push(&c);
+        map.entry("c").or_default().push(&a); // cycle: post -> a -> b -> c -> a
+
+        let mut out = Vec::new();
+        let mut visited = HashSet::new();
+        build_comment_thread("post", 0, &map, &mut visited, &mut out);
+
+        let ids: Vec<_> = out.iter().map(|n| n.comment.id.clone()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"], "cycle guard must stop before revisiting a node");
+    }
+
+    #[test]
+    fn feed_hides_orphaned_comment_until_parent_ingested() {
+        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core_a
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let comment = core_a
+            .create_object("comment".into(), "ghost-1".into(), "comment".into(), 60, Some(post.id.clone()))
+            .unwrap();
+
+        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        core_b.ingest_object(comment.clone()).unwrap();
+        assert!(
+            core_b.feed("ghost-1".into()).unwrap().is_empty(),
+            "a comment shouldn't surface anywhere before its post arrives"
+        );
+
+        core_b.ingest_object(post).unwrap();
+        let feed = core_b.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].comments.len(), 1);
+        assert_eq!(feed[0].comments[0].comment.payload, "comment");
+    }
+
+    #[test]
+    fn feed_top_level_items_are_defined_by_missing_references_not_object_type() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        core.create_object("notice".into(), "ghost-1".into(), "a future top-level type".into(), 3600, None)
+            .unwrap();
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].post.object_type, "notice");
+    }
+
+    #[test]
+    fn feed_ignores_non_comment_children_for_now() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        core.create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone()))
+            .unwrap();
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed.len(), 1);
+        assert!(
+            feed[0].comments.is_empty(),
+            "non-comment children aren't threaded yet — Milestone 5 tallies them separately"
         );
     }
 }

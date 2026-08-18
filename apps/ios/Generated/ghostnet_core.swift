@@ -539,10 +539,14 @@ public protocol GhostNetCoreProtocol : AnyObject {
     func createObject(objectType: String, ghostScope: String, payload: String, ttlSeconds: Int64, references: String?) throws  -> SignedObjectRecord
     
     /**
-     * Local feed for a Ghost scope: non-expired objects, newest first.
-     * No ranking beyond recency yet — that's a later milestone.
+     * Local feed for a Ghost scope: non-expired top-level objects (those
+     * with `references == None` — structural, not `object_type ==
+     * "post"`, so a future top-level type like need/offer or poll isn't
+     * hardcoded out), newest first, each with its comments already
+     * threaded and reactions already tallied. No ranking beyond recency
+     * yet — that's a later milestone.
      */
-    func feed(ghostScope: String) throws  -> [SignedObjectRecord]
+    func feed(ghostScope: String) throws  -> [FeedPost]
     
     /**
      * This device's public identity. Ephemeral by default — GhostNet
@@ -663,11 +667,15 @@ open func createObject(objectType: String, ghostScope: String, payload: String, 
 }
     
     /**
-     * Local feed for a Ghost scope: non-expired objects, newest first.
-     * No ranking beyond recency yet — that's a later milestone.
+     * Local feed for a Ghost scope: non-expired top-level objects (those
+     * with `references == None` — structural, not `object_type ==
+     * "post"`, so a future top-level type like need/offer or poll isn't
+     * hardcoded out), newest first, each with its comments already
+     * threaded and reactions already tallied. No ranking beyond recency
+     * yet — that's a later milestone.
      */
-open func feed(ghostScope: String)throws  -> [SignedObjectRecord] {
-    return try  FfiConverterSequenceTypeSignedObjectRecord.lift(try rustCallWithError(FfiConverterTypeGhostNetError.lift) {
+open func feed(ghostScope: String)throws  -> [FeedPost] {
+    return try  FfiConverterSequenceTypeFeedPost.lift(try rustCallWithError(FfiConverterTypeGhostNetError.lift) {
     uniffi_ghostnet_core_fn_method_ghostnetcore_feed(self.uniffiClonePointer(),
         FfiConverterString.lower(ghostScope),$0
     )
@@ -767,6 +775,159 @@ public func FfiConverterTypeGhostNetCore_lower(_ value: GhostNetCore) -> UnsafeM
 }
 
 
+/**
+ * One node in a threaded comment reply tree, pre-order flattened rather
+ * than a recursive struct — UniFFI handles `Vec<Record>` cleanly across
+ * the FFI boundary; a self-referential record is a needless risk this
+ * doesn't need to take. `depth` is 0 for a direct reply to the post, 1
+ * for a reply to a depth-0 comment, and so on — Swift renders indentation
+ * from this rather than walking any tree itself.
+ */
+public struct CommentNode {
+    public var comment: SignedObjectRecord
+    public var depth: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(comment: SignedObjectRecord, depth: UInt32) {
+        self.comment = comment
+        self.depth = depth
+    }
+}
+
+
+
+extension CommentNode: Equatable, Hashable {
+    public static func ==(lhs: CommentNode, rhs: CommentNode) -> Bool {
+        if lhs.comment != rhs.comment {
+            return false
+        }
+        if lhs.depth != rhs.depth {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(comment)
+        hasher.combine(depth)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCommentNode: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CommentNode {
+        return
+            try CommentNode(
+                comment: FfiConverterTypeSignedObjectRecord.read(from: &buf), 
+                depth: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CommentNode, into buf: inout [UInt8]) {
+        FfiConverterTypeSignedObjectRecord.write(value.comment, into: &buf)
+        FfiConverterUInt32.write(value.depth, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCommentNode_lift(_ buf: RustBuffer) throws -> CommentNode {
+    return try FfiConverterTypeCommentNode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCommentNode_lower(_ value: CommentNode) -> RustBuffer {
+    return FfiConverterTypeCommentNode.lower(value)
+}
+
+
+/**
+ * `feed()`'s per-post read model: the post itself, its comments already
+ * threaded, its reactions already tallied. None of this is wire-encoded —
+ * see the module doc comment.
+ */
+public struct FeedPost {
+    public var post: SignedObjectRecord
+    public var comments: [CommentNode]
+    public var reactions: [ReactionTally]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(post: SignedObjectRecord, comments: [CommentNode], reactions: [ReactionTally]) {
+        self.post = post
+        self.comments = comments
+        self.reactions = reactions
+    }
+}
+
+
+
+extension FeedPost: Equatable, Hashable {
+    public static func ==(lhs: FeedPost, rhs: FeedPost) -> Bool {
+        if lhs.post != rhs.post {
+            return false
+        }
+        if lhs.comments != rhs.comments {
+            return false
+        }
+        if lhs.reactions != rhs.reactions {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(post)
+        hasher.combine(comments)
+        hasher.combine(reactions)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFeedPost: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FeedPost {
+        return
+            try FeedPost(
+                post: FfiConverterTypeSignedObjectRecord.read(from: &buf), 
+                comments: FfiConverterSequenceTypeCommentNode.read(from: &buf), 
+                reactions: FfiConverterSequenceTypeReactionTally.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FeedPost, into buf: inout [UInt8]) {
+        FfiConverterTypeSignedObjectRecord.write(value.post, into: &buf)
+        FfiConverterSequenceTypeCommentNode.write(value.comments, into: &buf)
+        FfiConverterSequenceTypeReactionTally.write(value.reactions, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFeedPost_lift(_ buf: RustBuffer) throws -> FeedPost {
+    return try FfiConverterTypeFeedPost.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFeedPost_lower(_ value: FeedPost) -> RustBuffer {
+    return FfiConverterTypeFeedPost.lower(value)
+}
+
+
 public struct Identity {
     public var publicKeyHex: String
 
@@ -822,6 +983,77 @@ public func FfiConverterTypeIdentity_lift(_ buf: RustBuffer) throws -> Identity 
 #endif
 public func FfiConverterTypeIdentity_lower(_ value: Identity) -> RustBuffer {
     return FfiConverterTypeIdentity.lower(value)
+}
+
+
+/**
+ * Aggregated reaction count for one reaction type on a post. Always empty
+ * until Milestone 5 builds reaction objects — the field exists now so
+ * Milestone 5 doesn't need another `feed()` shape change to add it.
+ */
+public struct ReactionTally {
+    public var reactionType: String
+    public var count: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(reactionType: String, count: UInt32) {
+        self.reactionType = reactionType
+        self.count = count
+    }
+}
+
+
+
+extension ReactionTally: Equatable, Hashable {
+    public static func ==(lhs: ReactionTally, rhs: ReactionTally) -> Bool {
+        if lhs.reactionType != rhs.reactionType {
+            return false
+        }
+        if lhs.count != rhs.count {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(reactionType)
+        hasher.combine(count)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReactionTally: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ReactionTally {
+        return
+            try ReactionTally(
+                reactionType: FfiConverterString.read(from: &buf), 
+                count: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ReactionTally, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.reactionType, into: &buf)
+        FfiConverterUInt32.write(value.count, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReactionTally_lift(_ buf: RustBuffer) throws -> ReactionTally {
+    return try FfiConverterTypeReactionTally.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReactionTally_lower(_ value: ReactionTally) -> RustBuffer {
+    return FfiConverterTypeReactionTally.lower(value)
 }
 
 
@@ -1079,23 +1311,73 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeSignedObjectRecord: FfiConverterRustBuffer {
-    typealias SwiftType = [SignedObjectRecord]
+fileprivate struct FfiConverterSequenceTypeCommentNode: FfiConverterRustBuffer {
+    typealias SwiftType = [CommentNode]
 
-    public static func write(_ value: [SignedObjectRecord], into buf: inout [UInt8]) {
+    public static func write(_ value: [CommentNode], into buf: inout [UInt8]) {
         let len = Int32(value.count)
         writeInt(&buf, len)
         for item in value {
-            FfiConverterTypeSignedObjectRecord.write(item, into: &buf)
+            FfiConverterTypeCommentNode.write(item, into: &buf)
         }
     }
 
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [SignedObjectRecord] {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CommentNode] {
         let len: Int32 = try readInt(&buf)
-        var seq = [SignedObjectRecord]()
+        var seq = [CommentNode]()
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeSignedObjectRecord.read(from: &buf))
+            seq.append(try FfiConverterTypeCommentNode.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFeedPost: FfiConverterRustBuffer {
+    typealias SwiftType = [FeedPost]
+
+    public static func write(_ value: [FeedPost], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFeedPost.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FeedPost] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FeedPost]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFeedPost.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeReactionTally: FfiConverterRustBuffer {
+    typealias SwiftType = [ReactionTally]
+
+    public static func write(_ value: [ReactionTally], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeReactionTally.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ReactionTally] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ReactionTally]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeReactionTally.read(from: &buf))
         }
         return seq
     }
@@ -1156,7 +1438,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_ghostnet_core_checksum_method_ghostnetcore_create_object() != 53978) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_feed() != 16460) {
+    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_feed() != 55254) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ghostnet_core_checksum_method_ghostnetcore_identity() != 4774) {
