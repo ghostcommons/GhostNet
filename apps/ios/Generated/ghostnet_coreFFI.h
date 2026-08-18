@@ -268,7 +268,7 @@ void*_Nonnull uniffi_ghostnet_core_fn_constructor_ghostnetcore_new(RustBuffer db
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_FN_METHOD_GHOSTNETCORE_CREATE_OBJECT
 #define UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_FN_METHOD_GHOSTNETCORE_CREATE_OBJECT
-RustBuffer uniffi_ghostnet_core_fn_method_ghostnetcore_create_object(void*_Nonnull ptr, RustBuffer object_type, RustBuffer ghost_scope, RustBuffer payload, RustBuffer ttl_seconds, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_ghostnet_core_fn_method_ghostnetcore_create_object(void*_Nonnull ptr, RustBuffer object_type, RustBuffer ghost_scope, RustBuffer payload, int64_t ttl_seconds, RustBuffer references, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_GHOSTNET_CORE_FN_METHOD_GHOSTNETCORE_FEED

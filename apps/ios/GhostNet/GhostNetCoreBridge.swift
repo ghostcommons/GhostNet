@@ -69,10 +69,15 @@ final class GhostNetStore: GhostNetTransportDelegate {
         core.identity().publicKeyHex
     }
 
-    func createTextPost(ghostScope: String, text: String, ttlSeconds: Int64?) throws -> GhostNetObject {
+    /// `ttlSeconds` is required — every GhostNet object must expire (see
+    /// docs/carry-ttl-scope-semantics.md), so there's no "no expiry" call
+    /// path anywhere in this bridge. `references` is threaded through for
+    /// Milestone 4 (comments) to use; posts always pass `nil`.
+    func createTextPost(ghostScope: String, text: String, ttlSeconds: Int64) throws -> GhostNetObject {
         do {
             let record = try core.createObject(
-                objectType: "post", ghostScope: ghostScope, payload: text, ttlSeconds: ttlSeconds)
+                objectType: "post", ghostScope: ghostScope, payload: text,
+                ttlSeconds: ttlSeconds, references: nil)
             broadcast(record)
             return GhostNetObject(record: record)
         } catch {
@@ -127,7 +132,7 @@ struct GhostNetObject: Identifiable {
     let objectType: String
     let authorPublicKeyHex: String
     let createdAt: Date
-    let expiresAt: Date?
+    let expiresAt: Date
     let ghostScope: String
     let payload: String
 
@@ -136,7 +141,7 @@ struct GhostNetObject: Identifiable {
         objectType = record.objectType
         authorPublicKeyHex = record.authorPublicKeyHex
         createdAt = Date(timeIntervalSince1970: TimeInterval(record.createdAt))
-        expiresAt = record.expiresAt.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        expiresAt = Date(timeIntervalSince1970: TimeInterval(record.expiresAt))
         ghostScope = record.ghostScope
         payload = record.payload
     }

@@ -522,11 +522,21 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 public protocol GhostNetCoreProtocol : AnyObject {
     
     /**
-     * Author, sign, and persist a new object locally. `ttl_seconds` of
-     * `None` means no expiry (use sparingly — content should expire by
-     * default per the concept doc's ephemerality philosophy).
+     * Author, sign, and persist a new object locally.
+     *
+     * `ttl_seconds` is required and must be in
+     * `MIN_TTL_SECONDS..=max_ttl_seconds_for(&object_type)` — every
+     * object must expire, per docs/carry-ttl-scope-semantics.md; there is
+     * no "no expiry" option anywhere in this API.
+     *
+     * `references`, if set, must be the id of an object that exists
+     * locally and hasn't expired — you can only comment on/react to
+     * something you can actually see, which in practice means it's
+     * already in your local feed. The new object's `expires_at` is then
+     * clamped to `min(created_at + ttl_seconds, parent.expires_at)`, so a
+     * comment/reaction can never outlive what it's about.
      */
-    func createObject(objectType: String, ghostScope: String, payload: String, ttlSeconds: Int64?) throws  -> SignedObjectRecord
+    func createObject(objectType: String, ghostScope: String, payload: String, ttlSeconds: Int64, references: String?) throws  -> SignedObjectRecord
     
     /**
      * Local feed for a Ghost scope: non-expired objects, newest first.
@@ -544,8 +554,9 @@ public protocol GhostNetCoreProtocol : AnyObject {
      * Validate and persist an object received from a peer. Returns `true`
      * if newly stored, `false` if it was a duplicate or already expired.
      * Returns an error only for objects that fail validation (bad
-     * signature, tampered content, malformed fields) — these should never
-     * be re-propagated to other peers.
+     * signature, tampered content, malformed fields, TTL exceeding the
+     * ceiling for its claimed type) — these should never be
+     * re-propagated to other peers.
      */
     func ingestObject(record: SignedObjectRecord) throws  -> Bool
     
@@ -625,17 +636,28 @@ public convenience init(dbPath: String)throws  {
 
     
     /**
-     * Author, sign, and persist a new object locally. `ttl_seconds` of
-     * `None` means no expiry (use sparingly — content should expire by
-     * default per the concept doc's ephemerality philosophy).
+     * Author, sign, and persist a new object locally.
+     *
+     * `ttl_seconds` is required and must be in
+     * `MIN_TTL_SECONDS..=max_ttl_seconds_for(&object_type)` — every
+     * object must expire, per docs/carry-ttl-scope-semantics.md; there is
+     * no "no expiry" option anywhere in this API.
+     *
+     * `references`, if set, must be the id of an object that exists
+     * locally and hasn't expired — you can only comment on/react to
+     * something you can actually see, which in practice means it's
+     * already in your local feed. The new object's `expires_at` is then
+     * clamped to `min(created_at + ttl_seconds, parent.expires_at)`, so a
+     * comment/reaction can never outlive what it's about.
      */
-open func createObject(objectType: String, ghostScope: String, payload: String, ttlSeconds: Int64?)throws  -> SignedObjectRecord {
+open func createObject(objectType: String, ghostScope: String, payload: String, ttlSeconds: Int64, references: String?)throws  -> SignedObjectRecord {
     return try  FfiConverterTypeSignedObjectRecord.lift(try rustCallWithError(FfiConverterTypeGhostNetError.lift) {
     uniffi_ghostnet_core_fn_method_ghostnetcore_create_object(self.uniffiClonePointer(),
         FfiConverterString.lower(objectType),
         FfiConverterString.lower(ghostScope),
         FfiConverterString.lower(payload),
-        FfiConverterOptionInt64.lower(ttlSeconds),$0
+        FfiConverterInt64.lower(ttlSeconds),
+        FfiConverterOptionString.lower(references),$0
     )
 })
 }
@@ -667,8 +689,9 @@ open func identity() -> Identity {
      * Validate and persist an object received from a peer. Returns `true`
      * if newly stored, `false` if it was a duplicate or already expired.
      * Returns an error only for objects that fail validation (bad
-     * signature, tampered content, malformed fields) — these should never
-     * be re-propagated to other peers.
+     * signature, tampered content, malformed fields, TTL exceeding the
+     * ceiling for its claimed type) — these should never be
+     * re-propagated to other peers.
      */
 open func ingestObject(record: SignedObjectRecord)throws  -> Bool {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeGhostNetError.lift) {
@@ -818,14 +841,35 @@ public struct SignedObjectRecord {
     public var objectType: String
     public var authorPublicKeyHex: String
     public var createdAt: Int64
-    public var expiresAt: Int64?
+    public var expiresAt: Int64
     public var ghostScope: String
     public var payload: String
     public var signatureHex: String
+    /**
+     * The `id` of the object this one is about — a comment's parent
+     * post, a reaction's target, a retraction's target reaction. `None`
+     * for top-level objects like posts. Signed (part of
+     * `CanonicalFields`), so a relay can't reattach a comment to a
+     * different post without invalidating the signature. Not validated
+     * for existence on ingest — a comment may legitimately arrive before
+     * its post over BLE; that's a local-authoring-time check only, see
+     * `GhostNetCore::create_object`.
+     */
+    public var references: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, objectType: String, authorPublicKeyHex: String, createdAt: Int64, expiresAt: Int64?, ghostScope: String, payload: String, signatureHex: String) {
+    public init(id: String, objectType: String, authorPublicKeyHex: String, createdAt: Int64, expiresAt: Int64, ghostScope: String, payload: String, signatureHex: String, 
+        /**
+         * The `id` of the object this one is about — a comment's parent
+         * post, a reaction's target, a retraction's target reaction. `None`
+         * for top-level objects like posts. Signed (part of
+         * `CanonicalFields`), so a relay can't reattach a comment to a
+         * different post without invalidating the signature. Not validated
+         * for existence on ingest — a comment may legitimately arrive before
+         * its post over BLE; that's a local-authoring-time check only, see
+         * `GhostNetCore::create_object`.
+         */references: String?) {
         self.id = id
         self.objectType = objectType
         self.authorPublicKeyHex = authorPublicKeyHex
@@ -834,6 +878,7 @@ public struct SignedObjectRecord {
         self.ghostScope = ghostScope
         self.payload = payload
         self.signatureHex = signatureHex
+        self.references = references
     }
 }
 
@@ -865,6 +910,9 @@ extension SignedObjectRecord: Equatable, Hashable {
         if lhs.signatureHex != rhs.signatureHex {
             return false
         }
+        if lhs.references != rhs.references {
+            return false
+        }
         return true
     }
 
@@ -877,6 +925,7 @@ extension SignedObjectRecord: Equatable, Hashable {
         hasher.combine(ghostScope)
         hasher.combine(payload)
         hasher.combine(signatureHex)
+        hasher.combine(references)
     }
 }
 
@@ -892,10 +941,11 @@ public struct FfiConverterTypeSignedObjectRecord: FfiConverterRustBuffer {
                 objectType: FfiConverterString.read(from: &buf), 
                 authorPublicKeyHex: FfiConverterString.read(from: &buf), 
                 createdAt: FfiConverterInt64.read(from: &buf), 
-                expiresAt: FfiConverterOptionInt64.read(from: &buf), 
+                expiresAt: FfiConverterInt64.read(from: &buf), 
                 ghostScope: FfiConverterString.read(from: &buf), 
                 payload: FfiConverterString.read(from: &buf), 
-                signatureHex: FfiConverterString.read(from: &buf)
+                signatureHex: FfiConverterString.read(from: &buf), 
+                references: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -904,10 +954,11 @@ public struct FfiConverterTypeSignedObjectRecord: FfiConverterRustBuffer {
         FfiConverterString.write(value.objectType, into: &buf)
         FfiConverterString.write(value.authorPublicKeyHex, into: &buf)
         FfiConverterInt64.write(value.createdAt, into: &buf)
-        FfiConverterOptionInt64.write(value.expiresAt, into: &buf)
+        FfiConverterInt64.write(value.expiresAt, into: &buf)
         FfiConverterString.write(value.ghostScope, into: &buf)
         FfiConverterString.write(value.payload, into: &buf)
         FfiConverterString.write(value.signatureHex, into: &buf)
+        FfiConverterOptionString.write(value.references, into: &buf)
     }
 }
 
@@ -1004,8 +1055,8 @@ extension GhostNetError: Foundation.LocalizedError {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
-    typealias SwiftType = Int64?
+fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
+    typealias SwiftType = String?
 
     public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
         guard let value = value else {
@@ -1013,13 +1064,13 @@ fileprivate struct FfiConverterOptionInt64: FfiConverterRustBuffer {
             return
         }
         writeInt(&buf, Int8(1))
-        FfiConverterInt64.write(value, into: &buf)
+        FfiConverterString.write(value, into: &buf)
     }
 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
-        case 1: return try FfiConverterInt64.read(from: &buf)
+        case 1: return try FfiConverterString.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -1102,7 +1153,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_ghostnet_core_checksum_func_encode_object() != 18449) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_create_object() != 22146) {
+    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_create_object() != 53978) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ghostnet_core_checksum_method_ghostnetcore_feed() != 16460) {
@@ -1111,7 +1162,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_ghostnet_core_checksum_method_ghostnetcore_identity() != 4774) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_ingest_object() != 48639) {
+    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_ingest_object() != 3207) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ghostnet_core_checksum_method_ghostnetcore_purge_expired() != 3128) {

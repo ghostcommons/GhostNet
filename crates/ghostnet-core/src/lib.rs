@@ -13,12 +13,20 @@
 //! real BLE link between two physical iOS devices, not just in-process
 //! (see `apps/ios/Transport/GhostNetBLETransport.swift` and
 //! `docs/bitchat-lift-plan.md`).
+//!
+//! Milestone 3 (see `docs/carry-ttl-scope-semantics.md`) added object
+//! references (so a comment/reaction can point at what it's about) and
+//! made TTL mandatory and bounded: every object must expire, "no expiry"
+//! is no longer representable, and a child object's TTL is clamped to its
+//! parent's remaining lifetime at creation time. `PROTOCOL_VERSION` bumped
+//! to 2 because `references` and the now-required `expires_at` are both
+//! part of the signed canonical fields.
 
 uniffi::setup_scaffolding!();
 
 use rand::rngs::OsRng;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
@@ -27,7 +35,36 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Bump whenever the wire/object format changes in a way older clients
 /// can't parse. Keep this even though there's only one client today —
 /// see CLAUDE.md invariant on versioning from commit one.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Every object must expire — see docs/carry-ttl-scope-semantics.md's
+/// "TTL is absolute and never resets" section. `ttl_seconds` below this is
+/// rejected outright (an object can't be born already-dead).
+const MIN_TTL_SECONDS: i64 = 1;
+
+/// Default per-type ceiling — matches the design doc's suggested
+/// `STANDARD_SOCIAL_MAX_TTL` (7 days), not its higher
+/// `ABSOLUTE_PROTOCOL_MAX_TTL` (30 days) tier, which nothing currently
+/// needs and isn't built here.
+const DEFAULT_MAX_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
+
+/// Per-object-type TTL ceiling, checked on both authoring
+/// (`create_object`) and ingest. All three types in scope right now share
+/// one value — the point of this being a lookup keyed by `object_type`,
+/// rather than one flat constant, is that need/offer, poll, photo/video,
+/// lost-and-found, and event-announcement can each get their own tighter
+/// entry later (see docs/carry-ttl-scope-semantics.md's suggested ranges)
+/// without changing the shape of this check. An object_type this function
+/// doesn't recognize falls back to the default rather than being
+/// rejected — keeps the protocol forward-compatible with a future object
+/// type an older client doesn't know about yet, instead of hard-failing
+/// on anything unfamiliar.
+fn max_ttl_seconds_for(object_type: &str) -> i64 {
+    match object_type {
+        "post" | "comment" | "reaction" => DEFAULT_MAX_TTL_SECONDS,
+        _ => DEFAULT_MAX_TTL_SECONDS,
+    }
+}
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum GhostNetError {
@@ -59,10 +96,19 @@ pub struct SignedObjectRecord {
     pub object_type: String,
     pub author_public_key_hex: String,
     pub created_at: i64,
-    pub expires_at: Option<i64>,
+    pub expires_at: i64,
     pub ghost_scope: String,
     pub payload: String,
     pub signature_hex: String,
+    /// The `id` of the object this one is about — a comment's parent
+    /// post, a reaction's target, a retraction's target reaction. `None`
+    /// for top-level objects like posts. Signed (part of
+    /// `CanonicalFields`), so a relay can't reattach a comment to a
+    /// different post without invalidating the signature. Not validated
+    /// for existence on ingest — a comment may legitimately arrive before
+    /// its post over BLE; that's a local-authoring-time check only, see
+    /// `GhostNetCore::create_object`.
+    pub references: Option<String>,
 }
 
 /// Fields that are actually signed and hashed. `id` and `signature_hex` are
@@ -73,9 +119,10 @@ struct CanonicalFields<'a> {
     object_type: &'a str,
     author_public_key_hex: &'a str,
     created_at: i64,
-    expires_at: Option<i64>,
+    expires_at: i64,
     ghost_scope: &'a str,
     payload: &'a str,
+    references: Option<&'a str>,
 }
 
 fn canonical_bytes(f: &CanonicalFields) -> Result<Vec<u8>, GhostNetError> {
@@ -151,10 +198,11 @@ impl GhostNetCore {
                 object_type TEXT NOT NULL,
                 author_public_key_hex TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
-                expires_at INTEGER,
+                expires_at INTEGER NOT NULL,
                 ghost_scope TEXT NOT NULL,
                 payload TEXT NOT NULL,
-                signature_hex TEXT NOT NULL
+                signature_hex TEXT NOT NULL,
+                references_id TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_objects_scope_created
                 ON objects (ghost_scope, created_at DESC);
@@ -164,6 +212,19 @@ impl GhostNetCore {
             );",
         )
         .map_err(|e| GhostNetError::Storage(e.to_string()))?;
+
+        // Best-effort migrations for local dev DBs created before
+        // Milestone 3 — no real user data to protect yet (see CLAUDE.md
+        // item 5), so these are deliberately best-effort rather than a
+        // full migration framework. Both are no-ops against a database
+        // already created with the current schema.
+        let _ = db.execute("ALTER TABLE objects ADD COLUMN references_id TEXT", []);
+        // Pre-Milestone-3 rows may have a NULL expires_at (TTL used to be
+        // optional). expires_at is non-optional in Rust now, so a NULL
+        // row would fail to deserialize out of query_map — clean those up
+        // rather than let feed()/lookups error on legacy rows. Nothing
+        // valid can have NULL here going forward.
+        let _ = db.execute("DELETE FROM objects WHERE expires_at IS NULL", []);
 
         let signing_key = load_or_create_identity(&db)?;
 
@@ -181,61 +242,58 @@ impl GhostNetCore {
         }
     }
 
-    /// Author, sign, and persist a new object locally. `ttl_seconds` of
-    /// `None` means no expiry (use sparingly — content should expire by
-    /// default per the concept doc's ephemerality philosophy).
+    /// Author, sign, and persist a new object locally.
+    ///
+    /// `ttl_seconds` is required and must be in
+    /// `MIN_TTL_SECONDS..=max_ttl_seconds_for(&object_type)` — every
+    /// object must expire, per docs/carry-ttl-scope-semantics.md; there is
+    /// no "no expiry" option anywhere in this API.
+    ///
+    /// `references`, if set, must be the id of an object that exists
+    /// locally and hasn't expired — you can only comment on/react to
+    /// something you can actually see, which in practice means it's
+    /// already in your local feed. The new object's `expires_at` is then
+    /// clamped to `min(created_at + ttl_seconds, parent.expires_at)`, so a
+    /// comment/reaction can never outlive what it's about.
     pub fn create_object(
         &self,
         object_type: String,
         ghost_scope: String,
         payload: String,
-        ttl_seconds: Option<i64>,
+        ttl_seconds: i64,
+        references: Option<String>,
     ) -> Result<SignedObjectRecord, GhostNetError> {
         let state = self.inner.lock().expect("core mutex poisoned");
-        let now = now_unix();
-        let expires_at = ttl_seconds.map(|ttl| now + ttl);
-        let author_public_key_hex = hex::encode(state.signing_key.verifying_key().to_bytes());
-
-        let fields = CanonicalFields {
-            protocol_version: PROTOCOL_VERSION,
-            object_type: &object_type,
-            author_public_key_hex: &author_public_key_hex,
-            created_at: now,
-            expires_at,
-            ghost_scope: &ghost_scope,
-            payload: &payload,
-        };
-        let bytes = canonical_bytes(&fields)?;
-        let id = content_hash(&bytes);
-        let signature: Signature = state.signing_key.sign(&bytes);
-
-        let record = SignedObjectRecord {
-            id,
-            object_type,
-            author_public_key_hex,
-            created_at: now,
-            expires_at,
-            ghost_scope,
-            payload,
-            signature_hex: hex::encode(signature.to_bytes()),
-        };
-        insert_record(&state.db, &record)?;
-        Ok(record)
+        create_object_at(&state, now_unix(), object_type, ghost_scope, payload, ttl_seconds, references)
     }
 
     /// Validate and persist an object received from a peer. Returns `true`
     /// if newly stored, `false` if it was a duplicate or already expired.
     /// Returns an error only for objects that fail validation (bad
-    /// signature, tampered content, malformed fields) — these should never
-    /// be re-propagated to other peers.
+    /// signature, tampered content, malformed fields, TTL exceeding the
+    /// ceiling for its claimed type) — these should never be
+    /// re-propagated to other peers.
     pub fn ingest_object(&self, record: SignedObjectRecord) -> Result<bool, GhostNetError> {
         verify_record(&record)?;
 
         let now = now_unix();
-        if let Some(exp) = record.expires_at {
-            if exp <= now {
-                return Ok(false);
-            }
+        if record.expires_at <= now {
+            return Ok(false);
+        }
+
+        // Independent of create_object's own ceiling check — this is what
+        // actually stops a peer (not just this device) from propagating
+        // an object whose TTL was never legal in the first place. See
+        // docs/carry-ttl-scope-semantics.md and CLAUDE.md item on TTL:
+        // create_object's ceiling stops this device from authoring
+        // out-of-bounds data; this stops honest peers from storing and
+        // re-propagating someone else's.
+        let ceiling = max_ttl_seconds_for(&record.object_type);
+        if record.expires_at - record.created_at > ceiling {
+            return Err(GhostNetError::InvalidObject(format!(
+                "expires_at exceeds the max TTL ({ceiling}s) for object_type {:?}",
+                record.object_type
+            )));
         }
 
         let state = self.inner.lock().expect("core mutex poisoned");
@@ -258,9 +316,9 @@ impl GhostNetCore {
         let mut stmt = state
             .db
             .prepare(
-                "SELECT id, object_type, author_public_key_hex, created_at, expires_at, ghost_scope, payload, signature_hex
+                "SELECT id, object_type, author_public_key_hex, created_at, expires_at, ghost_scope, payload, signature_hex, references_id
                  FROM objects
-                 WHERE ghost_scope = ?1 AND (expires_at IS NULL OR expires_at > ?2)
+                 WHERE ghost_scope = ?1 AND expires_at > ?2
                  ORDER BY created_at DESC",
             )
             .map_err(|e| GhostNetError::Storage(e.to_string()))?;
@@ -276,6 +334,7 @@ impl GhostNetCore {
                     ghost_scope: row.get(5)?,
                     payload: row.get(6)?,
                     signature_hex: row.get(7)?,
+                    references: row.get(8)?,
                 })
             })
             .map_err(|e| GhostNetError::Storage(e.to_string()))?;
@@ -294,20 +353,105 @@ impl GhostNetCore {
         let now = now_unix();
         let n = state
             .db
-            .execute(
-                "DELETE FROM objects WHERE expires_at IS NOT NULL AND expires_at <= ?1",
-                [now],
-            )
+            .execute("DELETE FROM objects WHERE expires_at <= ?1", [now])
             .map_err(|e| GhostNetError::Storage(e.to_string()))?;
         Ok(n as u32)
     }
 }
 
+/// The actual body of `create_object`, taking `now` as a parameter instead
+/// of calling `now_unix()` internally. `GhostNetCore::create_object` is the
+/// only production caller (with the real time); tests use this directly to
+/// deterministically simulate elapsed time (e.g. "an object created 100
+/// seconds ago with a 1-second TTL is already expired") without sleeping
+/// or adding a test-only public API.
+fn create_object_at(
+    state: &CoreState,
+    now: i64,
+    object_type: String,
+    ghost_scope: String,
+    payload: String,
+    ttl_seconds: i64,
+    references: Option<String>,
+) -> Result<SignedObjectRecord, GhostNetError> {
+    let ceiling = max_ttl_seconds_for(&object_type);
+    if ttl_seconds < MIN_TTL_SECONDS || ttl_seconds > ceiling {
+        return Err(GhostNetError::InvalidObject(format!(
+            "ttl_seconds must be between {MIN_TTL_SECONDS} and {ceiling} for object_type {object_type:?}"
+        )));
+    }
+
+    let mut expires_at = now + ttl_seconds;
+    if let Some(parent_id) = &references {
+        let parent = lookup_local_object(&state.db, parent_id)?
+            .filter(|p| p.expires_at > now)
+            .ok_or_else(|| {
+                GhostNetError::InvalidObject(
+                    "references must point to a locally known, unexpired object".into(),
+                )
+            })?;
+        expires_at = expires_at.min(parent.expires_at);
+    }
+
+    let author_public_key_hex = hex::encode(state.signing_key.verifying_key().to_bytes());
+
+    let fields = CanonicalFields {
+        protocol_version: PROTOCOL_VERSION,
+        object_type: &object_type,
+        author_public_key_hex: &author_public_key_hex,
+        created_at: now,
+        expires_at,
+        ghost_scope: &ghost_scope,
+        payload: &payload,
+        references: references.as_deref(),
+    };
+    let bytes = canonical_bytes(&fields)?;
+    let id = content_hash(&bytes);
+    let signature: Signature = state.signing_key.sign(&bytes);
+
+    let record = SignedObjectRecord {
+        id,
+        object_type,
+        author_public_key_hex,
+        created_at: now,
+        expires_at,
+        ghost_scope,
+        payload,
+        signature_hex: hex::encode(signature.to_bytes()),
+        references,
+    };
+    insert_record(&state.db, &record)?;
+    Ok(record)
+}
+
+fn lookup_local_object(db: &Connection, id: &str) -> Result<Option<SignedObjectRecord>, GhostNetError> {
+    db.query_row(
+        "SELECT id, object_type, author_public_key_hex, created_at, expires_at, ghost_scope, payload, signature_hex, references_id
+         FROM objects WHERE id = ?1",
+        [id],
+        |row| {
+            Ok(SignedObjectRecord {
+                id: row.get(0)?,
+                object_type: row.get(1)?,
+                author_public_key_hex: row.get(2)?,
+                created_at: row.get(3)?,
+                expires_at: row.get(4)?,
+                ghost_scope: row.get(5)?,
+                payload: row.get(6)?,
+                signature_hex: row.get(7)?,
+                references: row.get(8)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| GhostNetError::Storage(e.to_string()))
+}
+
 fn insert_record(db: &Connection, r: &SignedObjectRecord) -> Result<(), GhostNetError> {
     db.execute(
         "INSERT OR IGNORE INTO objects
-            (id, object_type, author_public_key_hex, created_at, expires_at, ghost_scope, payload, signature_hex)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (id, object_type, author_public_key_hex, created_at, expires_at, ghost_scope, payload, signature_hex, references_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![
             r.id,
             r.object_type,
@@ -316,7 +460,8 @@ fn insert_record(db: &Connection, r: &SignedObjectRecord) -> Result<(), GhostNet
             r.expires_at,
             r.ghost_scope,
             r.payload,
-            r.signature_hex
+            r.signature_hex,
+            r.references
         ],
     )
     .map_err(|e| GhostNetError::Storage(e.to_string()))?;
@@ -336,6 +481,7 @@ fn verify_record(r: &SignedObjectRecord) -> Result<(), GhostNetError> {
         expires_at: r.expires_at,
         ghost_scope: &r.ghost_scope,
         payload: &r.payload,
+        references: r.references.as_deref(),
     };
     let bytes = canonical_bytes(&fields)?;
 
@@ -419,7 +565,7 @@ mod tests {
     #[test]
     fn create_and_feed_roundtrip() {
         let core = GhostNetCore::new(temp_db_path()).unwrap();
-        core.create_object("post".into(), "ghost-1".into(), "hello ghost".into(), None)
+        core.create_object("post".into(), "ghost-1".into(), "hello ghost".into(), 3600, None)
             .unwrap();
         let feed = core.feed("ghost-1".into()).unwrap();
         assert_eq!(feed.len(), 1);
@@ -429,9 +575,9 @@ mod tests {
     #[test]
     fn feed_is_scoped_per_ghost() {
         let core = GhostNetCore::new(temp_db_path()).unwrap();
-        core.create_object("post".into(), "ghost-1".into(), "in scope".into(), None)
+        core.create_object("post".into(), "ghost-1".into(), "in scope".into(), 3600, None)
             .unwrap();
-        core.create_object("post".into(), "ghost-2".into(), "other ghost".into(), None)
+        core.create_object("post".into(), "ghost-2".into(), "other ghost".into(), 3600, None)
             .unwrap();
         let feed = core.feed("ghost-1".into()).unwrap();
         assert_eq!(feed.len(), 1);
@@ -440,9 +586,16 @@ mod tests {
 
     #[test]
     fn expired_object_excluded_from_feed() {
+        // ttl_seconds must be positive now, so "already expired at
+        // creation" is simulated via create_object_at with a `now` in the
+        // past, not a negative ttl (create_object itself rejects those —
+        // see ttl_below_minimum_rejected).
         let core = GhostNetCore::new(temp_db_path()).unwrap();
-        core.create_object("post".into(), "ghost-1".into(), "short lived".into(), Some(-1))
-            .unwrap();
+        {
+            let state = core.inner.lock().unwrap();
+            create_object_at(&state, now_unix() - 100, "post".into(), "ghost-1".into(), "short lived".into(), 1, None)
+                .unwrap();
+        }
         let feed = core.feed("ghost-1".into()).unwrap();
         assert!(feed.is_empty(), "expired object should not appear in the feed");
     }
@@ -450,8 +603,11 @@ mod tests {
     #[test]
     fn purge_expired_removes_rows() {
         let core = GhostNetCore::new(temp_db_path()).unwrap();
-        core.create_object("post".into(), "ghost-1".into(), "will expire".into(), Some(-1))
-            .unwrap();
+        {
+            let state = core.inner.lock().unwrap();
+            create_object_at(&state, now_unix() - 100, "post".into(), "ghost-1".into(), "will expire".into(), 1, None)
+                .unwrap();
+        }
         let removed = core.purge_expired().unwrap();
         assert_eq!(removed, 1);
     }
@@ -460,7 +616,7 @@ mod tests {
     fn tampered_payload_fails_ingest() {
         let core_a = GhostNetCore::new(temp_db_path()).unwrap();
         let mut record = core_a
-            .create_object("post".into(), "ghost-1".into(), "original".into(), None)
+            .create_object("post".into(), "ghost-1".into(), "original".into(), 3600, None)
             .unwrap();
         record.payload = "tampered".into();
 
@@ -470,10 +626,27 @@ mod tests {
     }
 
     #[test]
+    fn tampered_expires_at_fails_ingest() {
+        // Distinct from tampered_payload_fails_ingest — proves expires_at
+        // specifically is signature-covered, i.e. a relay can't extend an
+        // object's lifetime in transit (docs/carry-ttl-scope-semantics.md:
+        // "attention must never make it live longer").
+        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let mut record = core_a
+            .create_object("post".into(), "ghost-1".into(), "original".into(), 3600, None)
+            .unwrap();
+        record.expires_at += 999_999;
+
+        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        let result = core_b.ingest_object(record);
+        assert!(result.is_err(), "tampering expires_at must invalidate the signature");
+    }
+
+    #[test]
     fn valid_object_ingests_once_and_dedupes() {
         let core_a = GhostNetCore::new(temp_db_path()).unwrap();
         let record = core_a
-            .create_object("post".into(), "ghost-1".into(), "shared".into(), None)
+            .create_object("post".into(), "ghost-1".into(), "shared".into(), 3600, None)
             .unwrap();
 
         let core_b = GhostNetCore::new(temp_db_path()).unwrap();
@@ -489,9 +662,14 @@ mod tests {
         // in transit — implementation doc: "expired/blocked/invalid objects
         // are not blindly propagated."
         let core_a = GhostNetCore::new(temp_db_path()).unwrap();
-        let record = core_a
-            .create_object("post".into(), "ghost-1".into(), "stale by the time it arrives".into(), Some(-5))
-            .unwrap();
+        let record = {
+            let state = core_a.inner.lock().unwrap();
+            create_object_at(
+                &state, now_unix() - 100, "post".into(), "ghost-1".into(),
+                "stale by the time it arrives".into(), 5, None,
+            )
+            .unwrap()
+        };
 
         let core_b = GhostNetCore::new(temp_db_path()).unwrap();
         let stored = core_b.ingest_object(record).unwrap();
@@ -503,7 +681,7 @@ mod tests {
     fn wire_encode_decode_roundtrips() {
         let core = GhostNetCore::new(temp_db_path()).unwrap();
         let record = core
-            .create_object("post".into(), "ghost-1".into(), "over the air".into(), None)
+            .create_object("post".into(), "ghost-1".into(), "over the air".into(), 3600, None)
             .unwrap();
 
         let bytes = encode_object(record.clone()).unwrap();
@@ -521,7 +699,7 @@ mod tests {
         // signature verification — decode_object itself proves nothing.
         let core_a = GhostNetCore::new(temp_db_path()).unwrap();
         let record = core_a
-            .create_object("post".into(), "ghost-1".into(), "via BLE".into(), None)
+            .create_object("post".into(), "ghost-1".into(), "via BLE".into(), 3600, None)
             .unwrap();
 
         let bytes = encode_object(record).unwrap();
@@ -541,7 +719,7 @@ mod tests {
         // tampered_payload_fails_ingest for the pre-encode case).
         let core_a = GhostNetCore::new(temp_db_path()).unwrap();
         let record = core_a
-            .create_object("post".into(), "ghost-1".into(), "original".into(), None)
+            .create_object("post".into(), "ghost-1".into(), "original".into(), 3600, None)
             .unwrap();
         let bytes = encode_object(record).unwrap();
 
@@ -556,5 +734,255 @@ mod tests {
     fn decode_object_rejects_garbage_bytes() {
         let result = decode_object(vec![0xFF, 0x00, 0x01, 0x02]);
         assert!(result.is_err(), "malformed CBOR must not decode into a record");
+    }
+
+    #[test]
+    fn ttl_below_minimum_rejected() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let result = core.create_object("post".into(), "ghost-1".into(), "x".into(), 0, None);
+        assert!(result.is_err(), "an object can't be born already-dead");
+    }
+
+    #[test]
+    fn ttl_above_ceiling_rejected() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let result = core.create_object(
+            "post".into(), "ghost-1".into(), "x".into(), DEFAULT_MAX_TTL_SECONDS + 1, None,
+        );
+        assert!(result.is_err(), "ttl_seconds must not exceed the ceiling for its object_type");
+    }
+
+    #[test]
+    fn references_field_round_trips_over_wire() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let parent = core
+            .create_object("post".into(), "ghost-1".into(), "parent".into(), 3600, None)
+            .unwrap();
+        let child = core
+            .create_object("comment".into(), "ghost-1".into(), "child".into(), 60, Some(parent.id.clone()))
+            .unwrap();
+
+        let bytes = encode_object(child.clone()).unwrap();
+        let decoded = decode_object(bytes).unwrap();
+        assert_eq!(decoded.references, Some(parent.id));
+        assert_eq!(decoded.references, child.references);
+    }
+
+    #[test]
+    fn tampered_references_fails_ingest() {
+        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let parent = core_a
+            .create_object("post".into(), "ghost-1".into(), "parent".into(), 3600, None)
+            .unwrap();
+        let other = core_a
+            .create_object("post".into(), "ghost-1".into(), "other".into(), 3600, None)
+            .unwrap();
+        let mut child = core_a
+            .create_object("comment".into(), "ghost-1".into(), "child".into(), 60, Some(parent.id))
+            .unwrap();
+
+        // Re-attach the comment to a different post after the fact.
+        child.references = Some(other.id);
+
+        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        let result = core_b.ingest_object(child);
+        assert!(result.is_err(), "tampering references must invalidate the signature");
+    }
+
+    #[test]
+    fn ingest_accepts_object_whose_reference_target_is_unknown_locally() {
+        // A comment may legitimately arrive before its post over BLE —
+        // ingest_object must not require the referenced object to already
+        // exist locally (that check is authoring-time only).
+        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let parent = core_a
+            .create_object("post".into(), "ghost-1".into(), "parent".into(), 3600, None)
+            .unwrap();
+        let child = core_a
+            .create_object("comment".into(), "ghost-1".into(), "child".into(), 60, Some(parent.id))
+            .unwrap();
+
+        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        // core_b never ingests `parent` at all.
+        let stored = core_b.ingest_object(child).unwrap();
+        assert!(stored, "a child object should still ingest even if its parent isn't locally known");
+    }
+
+    #[test]
+    fn create_object_rejects_reference_to_unknown_local_object() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let result = core.create_object(
+            "comment".into(), "ghost-1".into(), "orphaned".into(), 60, Some("nonexistent-id".into()),
+        );
+        assert!(result.is_err(), "you can't reference something you don't have locally");
+    }
+
+    #[test]
+    fn create_object_rejects_reference_to_expired_local_object() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let parent = {
+            let state = core.inner.lock().unwrap();
+            create_object_at(&state, now_unix() - 100, "post".into(), "ghost-1".into(), "will be expired".into(), 1, None)
+                .unwrap()
+        };
+        let result = core.create_object("comment".into(), "ghost-1".into(), "too late".into(), 60, Some(parent.id));
+        assert!(result.is_err(), "you can't comment on something that's already expired, even if it's still cached pending purge");
+    }
+
+    #[test]
+    fn child_ttl_is_clamped_to_parent_remaining_lifetime() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let parent = core
+            .create_object("post".into(), "ghost-1".into(), "short parent".into(), 60, None)
+            .unwrap();
+        let child = core
+            .create_object("comment".into(), "ghost-1".into(), "long child request".into(), 3600, Some(parent.id))
+            .unwrap();
+        assert_eq!(child.expires_at, parent.expires_at, "child TTL must be clamped down to the parent's remaining lifetime");
+    }
+
+    #[test]
+    fn child_ttl_uses_requested_value_when_shorter_than_parent() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let parent = core
+            .create_object("post".into(), "ghost-1".into(), "long parent".into(), DEFAULT_MAX_TTL_SECONDS, None)
+            .unwrap();
+        let child = core
+            .create_object("comment".into(), "ghost-1".into(), "short child".into(), 60, Some(parent.id))
+            .unwrap();
+        assert_eq!(child.expires_at, child.created_at + 60, "clamping must not extend a child's TTL past what it requested");
+        assert!(child.expires_at < parent.expires_at);
+    }
+
+    #[test]
+    fn absolute_ttl_is_unchanged_across_multiple_relay_hops() {
+        // The core absolute-TTL guarantee from docs/carry-ttl-scope-semantics.md:
+        // "attention may make an object travel farther, but attention must
+        // never make it live longer." Simulates 3 relay hops and asserts
+        // created_at/expires_at are byte-identical at every hop.
+        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let original = core_a
+            .create_object("post".into(), "ghost-1".into(), "well-traveled".into(), 3600, None)
+            .unwrap();
+
+        let mut current_bytes = encode_object(original.clone()).unwrap();
+        for _ in 0..3 {
+            let hop_core = GhostNetCore::new(temp_db_path()).unwrap();
+            let decoded = decode_object(current_bytes.clone()).unwrap();
+            assert_eq!(decoded.created_at, original.created_at, "created_at must not change across hops");
+            assert_eq!(decoded.expires_at, original.expires_at, "expires_at must not change across hops");
+            hop_core.ingest_object(decoded.clone()).unwrap();
+            current_bytes = encode_object(decoded).unwrap();
+        }
+    }
+
+    #[test]
+    fn ingest_rejects_object_exceeding_max_ttl_for_its_type() {
+        // Hand-constructs a validly signed record whose TTL exceeds the
+        // ceiling — bypassing create_object's own check entirely — to
+        // prove ingest_object independently enforces the ceiling rather
+        // than trusting the author's client to have checked it.
+        let mut csprng = OsRng;
+        let signing_key = SigningKey::generate(&mut csprng);
+        let author_public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let now = now_unix();
+        let excessive_expires_at = now + DEFAULT_MAX_TTL_SECONDS + 1000;
+
+        let fields = CanonicalFields {
+            protocol_version: PROTOCOL_VERSION,
+            object_type: "post",
+            author_public_key_hex: &author_public_key_hex,
+            created_at: now,
+            expires_at: excessive_expires_at,
+            ghost_scope: "ghost-1",
+            payload: "sneaky long-lived post",
+            references: None,
+        };
+        let bytes = canonical_bytes(&fields).unwrap();
+        let id = content_hash(&bytes);
+        let signature: Signature = signing_key.sign(&bytes);
+        let record = SignedObjectRecord {
+            id,
+            object_type: "post".into(),
+            author_public_key_hex,
+            created_at: now,
+            expires_at: excessive_expires_at,
+            ghost_scope: "ghost-1".into(),
+            payload: "sneaky long-lived post".into(),
+            signature_hex: hex::encode(signature.to_bytes()),
+            references: None,
+        };
+
+        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        let result = core_b.ingest_object(record);
+        assert!(result.is_err(), "ingest_object must independently enforce the max-TTL ceiling");
+    }
+
+    #[test]
+    fn opening_pre_milestone_3_database_migrates_successfully() {
+        let path = temp_db_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE objects (
+                    id TEXT PRIMARY KEY,
+                    object_type TEXT NOT NULL,
+                    author_public_key_hex TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER,
+                    ghost_scope TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    signature_hex TEXT NOT NULL
+                );
+                CREATE TABLE identity (
+                    id INTEGER PRIMARY KEY CHECK (id = 0),
+                    signing_key_bytes BLOB NOT NULL
+                );",
+            )
+            .unwrap();
+        }
+
+        let core = GhostNetCore::new(path).unwrap();
+        let parent = core
+            .create_object("post".into(), "ghost-1".into(), "post-migration".into(), 3600, None)
+            .unwrap();
+        let child = core
+            .create_object("comment".into(), "ghost-1".into(), "child".into(), 60, Some(parent.id.clone()))
+            .unwrap();
+        assert_eq!(child.references, Some(parent.id));
+    }
+
+    #[test]
+    fn legacy_rows_with_null_expiry_are_cleaned_up_on_open() {
+        let path = temp_db_path();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE objects (
+                    id TEXT PRIMARY KEY,
+                    object_type TEXT NOT NULL,
+                    author_public_key_hex TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER,
+                    ghost_scope TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    signature_hex TEXT NOT NULL
+                );
+                CREATE TABLE identity (
+                    id INTEGER PRIMARY KEY CHECK (id = 0),
+                    signing_key_bytes BLOB NOT NULL
+                );
+                INSERT INTO objects (id, object_type, author_public_key_hex, created_at, expires_at, ghost_scope, payload, signature_hex)
+                VALUES ('legacy-1', 'post', 'deadbeef', 0, NULL, 'ghost-1', 'never expires', 'ff');",
+            )
+            .unwrap();
+        }
+
+        let core = GhostNetCore::new(path).unwrap();
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert!(
+            feed.iter().all(|r| r.id != "legacy-1"),
+            "pre-mandatory-TTL rows with no expiry must be cleaned up, not crash feed()"
+        );
     }
 }

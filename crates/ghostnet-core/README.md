@@ -4,12 +4,12 @@ The shared Rust core: signed object model, Ed25519 identity, SQLite persistence,
 
 ## Status: builds and tests pass
 
-Verified on 2026-08-14 (macOS, rustc 1.97.1 / cargo 1.97.1): `cargo build` and `cargo test` both succeed as-is, and the `ed25519-dalek`/`rand_core` version snag described below did not occur with the dependency versions Cargo resolved on that run — flagging it in case a future `cargo update` reintroduces it. Milestone 2 (2026-08-17) added the wire encode/decode functions below and 4 more tests; the object model itself has now been exercised over a real BLE link between two physical devices, not just in-process.
+Verified on 2026-08-14 (macOS, rustc 1.97.1 / cargo 1.97.1): `cargo build` and `cargo test` both succeed as-is, and the `ed25519-dalek`/`rand_core` version snag described below did not occur with the dependency versions Cargo resolved on that run — flagging it in case a future `cargo update` reintroduces it. Milestone 2 (2026-08-17) added the wire encode/decode functions below and 4 more tests; the object model itself has now been exercised over a real BLE link between two physical devices, not just in-process. Milestone 3 (2026-08-18, see `docs/carry-ttl-scope-semantics.md`) added object references — so a comment/reaction can point at what it's about — and made TTL mandatory and per-object-type bounded: no object can be created without an expiry, replication can never reset or extend one, and a child object's TTL is clamped to its parent's remaining lifetime. 14 more tests, including a simulated multi-hop relay asserting `expires_at` never changes in transit.
 
 ```bash
 cd crates/ghostnet-core
 cargo build
-cargo test   # 12 passed; 0 failed
+cargo test   # 26 passed; 0 failed
 ```
 
 ### Possible snag on a future build
@@ -40,8 +40,8 @@ For the real iOS device+simulator build, use `scripts/build-ios-xcframework.sh` 
 ## What's implemented
 
 - `GhostNetCore::new(db_path)` — opens/creates SQLite, loads or generates an Ed25519 identity.
-- `create_object(...)` — builds a `SignedObjectRecord`, canonically CBOR-encodes it, hashes it (SHA-256) for the id, signs it, stores it.
-- `ingest_object(record)` — re-derives the hash and verifies the signature before ever storing or trusting a peer-supplied object. Rejects tampered or malformed objects with an error; silently drops (returns `false` for) duplicates and already-expired objects, per the implementation doc's "expired/blocked/invalid objects are not blindly propagated."
+- `create_object(object_type, ghost_scope, payload, ttl_seconds, references)` — builds a `SignedObjectRecord`, canonically CBOR-encodes it, hashes it (SHA-256) for the id, signs it, stores it. `ttl_seconds` is required and bounded per `object_type` (`max_ttl_seconds_for`, currently 7 days for post/comment/reaction). `references`, if set, must point at a locally known, unexpired object — the new object's TTL is then clamped to that parent's remaining lifetime, never allowed to extend it.
+- `ingest_object(record)` — re-derives the hash and verifies the signature before ever storing or trusting a peer-supplied object. Rejects tampered or malformed objects, and objects whose TTL exceeds the ceiling for their claimed type, with an error; silently drops (returns `false` for) duplicates and already-expired objects, per the implementation doc's "expired/blocked/invalid objects are not blindly propagated."
 - `feed(ghost_scope)` — chronological, TTL-filtered feed for a scope. No ranking beyond recency yet.
 - `purge_expired()` — deletes expired rows.
 - `encode_object(record)` / `decode_object(bytes)` — CBOR wire framing of a full `SignedObjectRecord` for transport (e.g. BLE). Free functions, not `GhostNetCore` methods, since they don't touch the database or identity. Decoding is not validation — `ingest_object` still re-verifies the signature; see the transport-layer tests (`wire_encode_decode_roundtrips`, `decoded_wire_object_still_ingests_and_verifies`, `tampered_bytes_decode_but_fail_ingest`, `decode_object_rejects_garbage_bytes`).

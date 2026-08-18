@@ -68,6 +68,16 @@ Design principles:
 
 GhostNet can be a social-media platform that sometimes gives the user a reason to stop using it. This philosophy should be protected as the product evolves.
 
+## 7.6 Here and Echoes: how content crosses Ghost boundaries
+
+Storage, propagation, and visibility are three separate concerns, not one. A device may keep an object cached, be willing to relay it to the next peer it meets, and still not show that object in its current Ghost's feed — all three states are independent and all three are meaningful. This is what makes it possible for content to physically travel between Ghosts without recreating a global feed: carrying an object is not the same as surfacing it.
+
+TTL is the load-bearing invariant that makes this safe. Every expiring object carries an immutable `created_at`/`expires_at` pair set once at creation; replication, popularity, reactions, comments, and movement between Ghosts must never reset or extend it. Attention may make an object travel farther through the crowd, but attention must never make it live longer — a video replicated to two thousand devices still dies on schedule, same as a post nobody saw. Dependent objects (comments, reactions, replies) are additionally capped at their parent's remaining lifetime, so a thread can't outlive the post it's attached to.
+
+This licenses a concrete product surface: **Here**, the default feed — content actually associated with the user's current Ghost — and **Echoes**, a separate, optional surface for content that physically arrived in the current Ghost by passing through a chain of real peer encounters, not a server-side recommendation. An Echo has a genuine physical propagation history (Ghost A → someone who left → Ghost B → another peer → Ghost C → here) even when GhostNet doesn't expose the full path. This is how a concert clip can plausibly turn into something resembling digital folklore — Austin to Houston to New Orleans — without GhostNet ever running anything resembling a global algorithm: it happens because people carrying valid, unexpired copies physically moved through those networks, and it still stops the moment the copies expire.
+
+Leaving a Ghost ends live participation in it — no more browsing its ongoing feed — but does not delete what's already cached; those objects may keep counting down toward their own expiration and remain eligible to propagate onward, exactly the way a Ghost's echoes can outlive the Ghost itself for a little while, never past their original expiry. See `docs/carry-ttl-scope-semantics.md` for the full formalization, including the GHOST_LOCAL/CARRYABLE/DIRECT scope model this implies.
+
 ## 8. Identity and relationships
 
 Default to contextual identity — a pseudonym within a Ghost that doesn't automatically become a globally searchable permanent profile (e.g. `silver-otter-41` tonight, `neon-comet-92` next week; neither publicly linkable). Users who want continuity can mutually exchange persistent public keys via a "Remember each other" action; future Ghosts can then recognize that trusted relationship without a global follower database.
