@@ -781,17 +781,22 @@ public func FfiConverterTypeGhostNetCore_lower(_ value: GhostNetCore) -> UnsafeM
  * the FFI boundary; a self-referential record is a needless risk this
  * doesn't need to take. `depth` is 0 for a direct reply to the post, 1
  * for a reply to a depth-0 comment, and so on — Swift renders indentation
- * from this rather than walking any tree itself.
+ * from this rather than walking any tree itself. `reactions` is this
+ * specific comment's own tally — a reaction can target a comment exactly
+ * the way it targets a post (the parent-exists/unexpired rule from
+ * Milestone 3 was never post-specific), so a reply can be reacted to too.
  */
 public struct CommentNode {
     public var comment: SignedObjectRecord
     public var depth: UInt32
+    public var reactions: [ReactionTally]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(comment: SignedObjectRecord, depth: UInt32) {
+    public init(comment: SignedObjectRecord, depth: UInt32, reactions: [ReactionTally]) {
         self.comment = comment
         self.depth = depth
+        self.reactions = reactions
     }
 }
 
@@ -805,12 +810,16 @@ extension CommentNode: Equatable, Hashable {
         if lhs.depth != rhs.depth {
             return false
         }
+        if lhs.reactions != rhs.reactions {
+            return false
+        }
         return true
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(comment)
         hasher.combine(depth)
+        hasher.combine(reactions)
     }
 }
 
@@ -823,13 +832,15 @@ public struct FfiConverterTypeCommentNode: FfiConverterRustBuffer {
         return
             try CommentNode(
                 comment: FfiConverterTypeSignedObjectRecord.read(from: &buf), 
-                depth: FfiConverterUInt32.read(from: &buf)
+                depth: FfiConverterUInt32.read(from: &buf), 
+                reactions: FfiConverterSequenceTypeReactionTally.read(from: &buf)
         )
     }
 
     public static func write(_ value: CommentNode, into buf: inout [UInt8]) {
         FfiConverterTypeSignedObjectRecord.write(value.comment, into: &buf)
         FfiConverterUInt32.write(value.depth, into: &buf)
+        FfiConverterSequenceTypeReactionTally.write(value.reactions, into: &buf)
     }
 }
 
@@ -851,8 +862,8 @@ public func FfiConverterTypeCommentNode_lower(_ value: CommentNode) -> RustBuffe
 
 /**
  * `feed()`'s per-post read model: the post itself, its comments already
- * threaded, its reactions already tallied. None of this is wire-encoded —
- * see the module doc comment.
+ * threaded (each with its own reaction tally), its own reactions already
+ * tallied. None of this is wire-encoded — see the module doc comment.
  */
 public struct FeedPost {
     public var post: SignedObjectRecord
@@ -987,9 +998,7 @@ public func FfiConverterTypeIdentity_lower(_ value: Identity) -> RustBuffer {
 
 
 /**
- * Aggregated reaction count for one reaction type on a post. Always empty
- * until Milestone 5 builds reaction objects — the field exists now so
- * Milestone 5 doesn't need another `feed()` shape change to add it.
+ * Aggregated reaction count for one reaction type on a post or comment.
  */
 public struct ReactionTally {
     public var reactionType: String

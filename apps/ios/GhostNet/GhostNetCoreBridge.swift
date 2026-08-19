@@ -103,6 +103,43 @@ final class GhostNetStore: GhostNetTransportDelegate {
         }
     }
 
+    /// Milestone 5: reacting to a post. `reactionType` is a free string at
+    /// this layer (e.g. an emoji) — `ContentView` restricts it to a small
+    /// fixed set, `ghostnet-core` doesn't.
+    func createReaction(ghostScope: String, reactionType: String, ttlSeconds: Int64, parentID: String) throws -> GhostNetObject {
+        do {
+            let record = try core.createObject(
+                objectType: "reaction", ghostScope: ghostScope, payload: reactionType,
+                ttlSeconds: ttlSeconds, references: parentID)
+            broadcast(record)
+            return GhostNetObject(record: record)
+        } catch {
+            throw GhostNetStoreError.underlying(String(describing: error))
+        }
+    }
+
+    /// Milestone 5: un-reacting — `reactionID` must be this device's own
+    /// reaction object; `ghostnet-core` rejects retracting anyone else's
+    /// (`create_object_rejects_retraction_from_different_author`).
+    /// `ttlSeconds` only exists here for call-shape symmetry with the other
+    /// create* methods — `ghostnet-core` always overrides it to exactly
+    /// match the target reaction's own `expiresAt`, never shorter or
+    /// longer (see `retraction_ttl_exactly_matches_target_reaction_regardless_of_requested_ttl`),
+    /// so any valid positive value works.
+    func createRetraction(ghostScope: String, reactionID: String) throws -> GhostNetObject {
+        do {
+            let record = try core.createObject(
+                objectType: "retraction", ghostScope: ghostScope, payload: "",
+                ttlSeconds: Self.retractionPlaceholderTTLSeconds, references: reactionID)
+            broadcast(record)
+            return GhostNetObject(record: record)
+        } catch {
+            throw GhostNetStoreError.underlying(String(describing: error))
+        }
+    }
+
+    private static let retractionPlaceholderTTLSeconds: Int64 = 60
+
     func feed(ghostScope: String) throws -> [GhostNetFeedPost] {
         do {
             return try core.feed(ghostScope: ghostScope).map(GhostNetFeedPost.init(feedPost:))
@@ -169,31 +206,53 @@ struct GhostNetObject: Identifiable {
 /// `CommentNode` the same way `GhostNetObject` decouples from
 /// `SignedObjectRecord`. `depth` (0 = direct reply to the post) drives
 /// indentation in `ContentView` — the tree is already flattened and
-/// ordered by `ghostnet-core`, nothing here walks it.
+/// ordered by `ghostnet-core`, nothing here walks it. `reactions` is this
+/// specific comment's own tally — a reaction can target a comment or
+/// nested reply exactly the way it targets a post.
 struct GhostNetCommentNode: Identifiable {
     let comment: GhostNetObject
     let depth: Int
+    let reactions: [GhostNetReactionTally]
 
     var id: String { comment.id }
 
     init(node: CommentNode) {
         comment = GhostNetObject(record: node.comment)
         depth = Int(node.depth)
+        reactions = node.reactions.map(GhostNetReactionTally.init(tally:))
+    }
+}
+
+/// One aggregated reaction count, decoupled from the generated
+/// `ReactionTally` the same way everything else here decouples from its
+/// generated counterpart. `ghostnet-core` has already resolved
+/// react/retract/react-again history down to this single number — nothing
+/// in `ContentView` re-derives it.
+struct GhostNetReactionTally: Identifiable {
+    let reactionType: String
+    let count: Int
+
+    var id: String { reactionType }
+
+    init(tally: ReactionTally) {
+        reactionType = tally.reactionType
+        count = Int(tally.count)
     }
 }
 
 /// App-facing view of a `FeedPost` — a post with its comments already
-/// threaded. Reaction tallies aren't surfaced yet (always empty until
-/// Milestone 5 builds reactions) — left off this wrapper entirely rather
-/// than exposed as a permanently-empty array nothing reads.
+/// threaded and its reactions already tallied (Milestone 5; always empty
+/// before that).
 struct GhostNetFeedPost: Identifiable {
     let post: GhostNetObject
     let comments: [GhostNetCommentNode]
+    let reactions: [GhostNetReactionTally]
 
     var id: String { post.id }
 
     init(feedPost: FeedPost) {
         post = GhostNetObject(record: feedPost.post)
         comments = feedPost.comments.map(GhostNetCommentNode.init(node:))
+        reactions = feedPost.reactions.map(GhostNetReactionTally.init(tally:))
     }
 }

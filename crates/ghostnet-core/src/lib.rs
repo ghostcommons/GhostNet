@@ -23,12 +23,39 @@
 //! part of the signed canonical fields.
 //!
 //! Milestone 4 changed `feed()`'s return shape from a flat list to
-//! `Vec<FeedPost>` — each post with its comments already threaded and
-//! reaction tallies already aggregated (the latter unpopulated until
-//! Milestone 5 builds reactions). `FeedPost`/`CommentNode`/`ReactionTally`
-//! are read models only, never wire-encoded, so their shape can keep
-//! evolving without another `PROTOCOL_VERSION` bump — only
-//! `SignedObjectRecord` is sent over the wire.
+//! `Vec<FeedPost>` — each post with its comments already threaded.
+//! `FeedPost`/`CommentNode`/`ReactionTally` are read models only, never
+//! wire-encoded, so their shape can keep evolving without another
+//! `PROTOCOL_VERSION` bump — only `SignedObjectRecord` is sent over the
+//! wire.
+//!
+//! Milestone 5 added reactions and un-react. A `"reaction"` object
+//! references its target the same way a comment does — a post, but also a
+//! comment or nested reply, since the parent-exists/unexpired rule was
+//! never post-specific; `CommentNode.reactions` and `FeedPost.reactions`
+//! are each that node's own tally. A `"retraction"` object references the
+//! specific reaction it cancels, and is special-cased in
+//! `create_object_at`: it must be authored by the same identity as the
+//! reaction it targets (checked at creation time — an honest client won't
+//! let you retract someone else's reaction, though `ingest_object` will
+//! still store a forged one from a peer, same as it stores anything else
+//! validly signed; the mismatch is instead caught at aggregation time in
+//! `feed()`), its target must actually be a `"reaction"`, and its TTL is
+//! forced to *exactly* match the target reaction's `expires_at` rather
+//! than the usual `min(requested, parent)` clamp — a shorter-lived
+//! retraction could otherwise itself expire before the reaction it cancels
+//! does, letting the reaction reappear in the tally for whatever time
+//! remained. `feed()`'s tally aggregation treats the single most recent
+//! event per `(author, reaction_type)` as authoritative, not a running
+//! add/remove count, so react → retract → react again correctly ends up
+//! counted. Ordering ties (`now_unix()` has whole-second resolution, and a
+//! toggle button's fast react/un-react tap is exactly the case that hits
+//! it) are resolved structurally where possible — a retraction is causally
+//! guaranteed to be at least as recent as its own target reaction, tie or
+//! not, see `effective_event_for_instance` — and fall back to a
+//! deterministic but arbitrary `(created_at, id)` comparison only between
+//! genuinely unrelated events, which has no structural resolution
+//! available.
 
 uniffi::setup_scaffolding!();
 
@@ -70,7 +97,7 @@ const DEFAULT_MAX_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
 /// on anything unfamiliar.
 fn max_ttl_seconds_for(object_type: &str) -> i64 {
     match object_type {
-        "post" | "comment" | "reaction" => DEFAULT_MAX_TTL_SECONDS,
+        "post" | "comment" | "reaction" | "retraction" => DEFAULT_MAX_TTL_SECONDS,
         _ => DEFAULT_MAX_TTL_SECONDS,
     }
 }
@@ -145,16 +172,18 @@ const MAX_COMMENT_THREAD_DEPTH: u32 = 64;
 /// the FFI boundary; a self-referential record is a needless risk this
 /// doesn't need to take. `depth` is 0 for a direct reply to the post, 1
 /// for a reply to a depth-0 comment, and so on — Swift renders indentation
-/// from this rather than walking any tree itself.
+/// from this rather than walking any tree itself. `reactions` is this
+/// specific comment's own tally — a reaction can target a comment exactly
+/// the way it targets a post (the parent-exists/unexpired rule from
+/// Milestone 3 was never post-specific), so a reply can be reacted to too.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct CommentNode {
     pub comment: SignedObjectRecord,
     pub depth: u32,
+    pub reactions: Vec<ReactionTally>,
 }
 
-/// Aggregated reaction count for one reaction type on a post. Always empty
-/// until Milestone 5 builds reaction objects — the field exists now so
-/// Milestone 5 doesn't need another `feed()` shape change to add it.
+/// Aggregated reaction count for one reaction type on a post or comment.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ReactionTally {
     pub reaction_type: String,
@@ -162,8 +191,8 @@ pub struct ReactionTally {
 }
 
 /// `feed()`'s per-post read model: the post itself, its comments already
-/// threaded, its reactions already tallied. None of this is wire-encoded —
-/// see the module doc comment.
+/// threaded (each with its own reaction tally), its own reactions already
+/// tallied. None of this is wire-encoded — see the module doc comment.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FeedPost {
     pub post: SignedObjectRecord,
@@ -397,16 +426,23 @@ impl GhostNetCore {
         // Ascending fetch order means each parent's children land in this
         // map already sorted by (created_at, id) — no separate sort needed
         // when threading below. Only "comment" objects get threaded; a
-        // reaction/retraction (Milestone 5) or any other future type with
-        // `references` set is deliberately excluded here, not crashed on —
-        // Milestone 5 tallies those separately into `reactions`.
+        // reaction/retraction or any other future type with `references`
+        // set is deliberately excluded here, not crashed on — reactions
+        // are tallied separately below into `reactions`.
         let mut comments_by_parent: HashMap<&str, Vec<&SignedObjectRecord>> = HashMap::new();
+        // Keyed by the target post id.
+        let mut reactions_by_parent: HashMap<&str, Vec<&SignedObjectRecord>> = HashMap::new();
+        // Keyed by the target *reaction's* id, not the post — a retraction
+        // references the specific reaction it cancels.
+        let mut retractions_by_parent: HashMap<&str, Vec<&SignedObjectRecord>> = HashMap::new();
         for r in &all {
-            if r.object_type == "comment" {
-                if let Some(parent) = &r.references {
-                    comments_by_parent.entry(parent.as_str()).or_default().push(r);
-                }
-            }
+            let Some(parent) = &r.references else { continue };
+            match r.object_type.as_str() {
+                "comment" => comments_by_parent.entry(parent.as_str()).or_default().push(r),
+                "reaction" => reactions_by_parent.entry(parent.as_str()).or_default().push(r),
+                "retraction" => retractions_by_parent.entry(parent.as_str()).or_default().push(r),
+                _ => continue,
+            };
         }
 
         let mut posts: Vec<FeedPost> = all
@@ -415,8 +451,15 @@ impl GhostNetCore {
             .map(|post| {
                 let mut comments = Vec::new();
                 let mut visited = HashSet::new();
-                build_comment_thread(&post.id, 0, &comments_by_parent, &mut visited, &mut comments);
-                FeedPost { post: post.clone(), comments, reactions: Vec::new() }
+                build_comment_thread(
+                    &post.id, 0, &comments_by_parent, &reactions_by_parent, &retractions_by_parent,
+                    &mut visited, &mut comments,
+                );
+                let reactions = tally_reactions(
+                    reactions_by_parent.get(post.id.as_str()).map(Vec::as_slice).unwrap_or(&[]),
+                    &retractions_by_parent,
+                );
+                FeedPost { post: post.clone(), comments, reactions }
             })
             .collect();
 
@@ -459,6 +502,8 @@ fn create_object_at(
         )));
     }
 
+    let author_public_key_hex = hex::encode(state.signing_key.verifying_key().to_bytes());
+
     let mut expires_at = now + ttl_seconds;
     if let Some(parent_id) = &references {
         let parent = lookup_local_object(&state.db, parent_id)?
@@ -468,10 +513,28 @@ fn create_object_at(
                     "references must point to a locally known, unexpired object".into(),
                 )
             })?;
-        expires_at = expires_at.min(parent.expires_at);
-    }
 
-    let author_public_key_hex = hex::encode(state.signing_key.verifying_key().to_bytes());
+        if object_type == "retraction" {
+            if parent.object_type != "reaction" {
+                return Err(GhostNetError::InvalidObject(
+                    "a retraction must reference a reaction, not any other object type".into(),
+                ));
+            }
+            if parent.author_public_key_hex != author_public_key_hex {
+                return Err(GhostNetError::InvalidObject(
+                    "a retraction must be authored by the same identity as the reaction it targets".into(),
+                ));
+            }
+            // Exact match, not the usual min(requested, parent) clamp — a
+            // shorter-lived retraction could otherwise expire before the
+            // reaction it cancels does, letting the reaction reappear in
+            // the tally for whatever time remained. See the module doc
+            // comment and docs/carry-ttl-scope-semantics.md.
+            expires_at = parent.expires_at;
+        } else {
+            expires_at = expires_at.min(parent.expires_at);
+        }
+    }
 
     let fields = CanonicalFields {
         protocol_version: PROTOCOL_VERSION,
@@ -526,6 +589,8 @@ fn build_comment_thread<'a>(
     parent_id: &str,
     depth: u32,
     comments_by_parent: &HashMap<&str, Vec<&'a SignedObjectRecord>>,
+    reactions_by_parent: &HashMap<&str, Vec<&'a SignedObjectRecord>>,
+    retractions_by_parent: &HashMap<&str, Vec<&'a SignedObjectRecord>>,
     visited: &mut HashSet<String>,
     out: &mut Vec<CommentNode>,
 ) {
@@ -539,8 +604,114 @@ fn build_comment_thread<'a>(
         if !visited.insert(child.id.clone()) {
             continue;
         }
-        out.push(CommentNode { comment: (*child).clone(), depth });
-        build_comment_thread(&child.id, depth + 1, comments_by_parent, visited, out);
+        let reactions = tally_reactions(
+            reactions_by_parent.get(child.id.as_str()).map(Vec::as_slice).unwrap_or(&[]),
+            retractions_by_parent,
+        );
+        out.push(CommentNode { comment: (*child).clone(), depth, reactions });
+        build_comment_thread(&child.id, depth + 1, comments_by_parent, reactions_by_parent, retractions_by_parent, visited, out);
+    }
+}
+
+/// Aggregates one post's reaction objects into tallies. Per `(author,
+/// reaction_type)`, the single most recent event — by `(created_at, id)`,
+/// where a reaction instance is an "add" event and a retraction validly
+/// targeting one of that author's instances is a "remove" event — decides
+/// whether that author currently counts, not a running add/remove total.
+/// This makes the tally a deterministic, order-independent pure function
+/// of whatever objects a given device happens to have locally: every peer
+/// computes the same result from the same object set regardless of the
+/// order objects arrived in, which matters because nothing in this
+/// peer-to-peer system hands out a canonical arrival order.
+///
+/// A retraction only counts as a "remove" if its own author matches the
+/// target reaction's author — `create_object_at` already enforces this at
+/// creation time for an honest client, but this is the defense-in-depth
+/// check for a forged retraction from a different author that still made
+/// it through `ingest_object` (which only checks signature/hash/expiry,
+/// never cross-object authorization; see the module doc comment).
+fn tally_reactions<'a>(
+    post_reactions: &[&'a SignedObjectRecord],
+    retractions_by_parent: &HashMap<&str, Vec<&'a SignedObjectRecord>>,
+) -> Vec<ReactionTally> {
+    let mut groups: HashMap<(&str, &str), Vec<&SignedObjectRecord>> = HashMap::new();
+    for r in post_reactions {
+        groups.entry((r.author_public_key_hex.as_str(), r.payload.as_str())).or_default().push(r);
+    }
+
+    let mut counts: HashMap<&str, u32> = HashMap::new();
+    for ((_, reaction_type), instances) in &groups {
+        let mut latest: Option<(i64, &str, bool)> = None; // (created_at, id, is_add)
+        for instance in instances {
+            let (created_at, id, is_add) = effective_event_for_instance(instance, retractions_by_parent);
+            consider_event(&mut latest, created_at, id, is_add);
+        }
+        if let Some((_, _, true)) = latest {
+            *counts.entry(reaction_type).or_insert(0) += 1;
+        }
+    }
+
+    let mut tallies: Vec<ReactionTally> = counts
+        .into_iter()
+        .map(|(reaction_type, count)| ReactionTally { reaction_type: reaction_type.to_string(), count })
+        .collect();
+    tallies.sort_by(|a, b| a.reaction_type.cmp(&b.reaction_type));
+    tallies
+}
+
+/// Resolves a single reaction instance down to its own effective event —
+/// either its own "add" (`created_at`, `id`, `true`), or the "remove" from
+/// the most recent of its own valid retractions if any exist.
+///
+/// `now_unix()` has whole-second resolution, so a reaction and a retraction
+/// created within the same second — exactly what happens when a user taps
+/// react then immediately taps un-react, the toggle UI's normal fast path —
+/// can tie on `created_at`. For *this specific pair*, the tie isn't
+/// actually ambiguous: `create_object_at`'s local-existence rule means a
+/// retraction can only be created once its target reaction already exists,
+/// so a retraction is always causally at or after its own target, even
+/// when the clock can't tell them apart. This function resolves that tie
+/// correctly (retraction wins) rather than falling through to the
+/// order-agnostic `(created_at, id)` comparison `consider_event` uses for
+/// comparing events with no such structural relationship — e.g. this
+/// instance's effective event against a *different*, independent reaction
+/// instance from the same author (a re-react after a retraction). That
+/// residual case has no structural tiebreak available and is a real,
+/// accepted limitation of coarse wall-clock ordering in a system with no
+/// synchronized clocks — not resolved here.
+fn effective_event_for_instance<'a>(
+    instance: &'a SignedObjectRecord,
+    retractions_by_parent: &HashMap<&str, Vec<&'a SignedObjectRecord>>,
+) -> (i64, &'a str, bool) {
+    let mut best_retraction: Option<(i64, &'a str)> = None;
+    if let Some(retractions) = retractions_by_parent.get(instance.id.as_str()) {
+        for r in retractions {
+            if r.author_public_key_hex != instance.author_public_key_hex {
+                continue;
+            }
+            let candidate = (r.created_at, r.id.as_str());
+            best_retraction = Some(match best_retraction {
+                Some(current) if current > candidate => current,
+                _ => candidate,
+            });
+        }
+    }
+    match best_retraction {
+        Some((created_at, id)) if created_at >= instance.created_at => (created_at, id, false),
+        _ => (instance.created_at, instance.id.as_str(), true),
+    }
+}
+
+/// Keeps `latest` set to whichever candidate has the greatest `(created_at,
+/// id)` seen so far — `id` (a content hash) breaks ties deterministically
+/// between events with identical `created_at`, which `now_unix()`'s
+/// second-granularity makes a real possibility, not just a theoretical one.
+fn consider_event<'a>(latest: &mut Option<(i64, &'a str, bool)>, created_at: i64, id: &'a str, is_add: bool) {
+    let candidate = (created_at, id, is_add);
+    match latest {
+        None => *latest = Some(candidate),
+        Some(current) if (candidate.0, candidate.1) > (current.0, current.1) => *latest = Some(candidate),
+        Some(_) => {}
     }
 }
 
@@ -1203,9 +1374,10 @@ mod tests {
         map.entry("b").or_default().push(&c);
         map.entry("c").or_default().push(&a); // cycle: post -> a -> b -> c -> a
 
+        let empty: HashMap<&str, Vec<&SignedObjectRecord>> = HashMap::new();
         let mut out = Vec::new();
         let mut visited = HashSet::new();
-        build_comment_thread("post", 0, &map, &mut visited, &mut out);
+        build_comment_thread("post", 0, &map, &empty, &empty, &mut visited, &mut out);
 
         let ids: Vec<_> = out.iter().map(|n| n.comment.id.clone()).collect();
         assert_eq!(ids, vec!["a", "b", "c"], "cycle guard must stop before revisiting a node");
@@ -1258,7 +1430,351 @@ mod tests {
         assert_eq!(feed.len(), 1);
         assert!(
             feed[0].comments.is_empty(),
-            "non-comment children aren't threaded yet — Milestone 5 tallies them separately"
+            "a reaction must never leak into the comment thread, even though it's now tallied separately (Milestone 5)"
+        );
+        assert_eq!(feed[0].reactions.len(), 1);
+        assert_eq!(feed[0].reactions[0].reaction_type, "👍");
+        assert_eq!(feed[0].reactions[0].count, 1);
+    }
+
+    fn sign_record(
+        signing_key: &SigningKey,
+        object_type: &str,
+        ghost_scope: &str,
+        payload: &str,
+        created_at: i64,
+        expires_at: i64,
+        references: Option<&str>,
+    ) -> SignedObjectRecord {
+        let author_public_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let fields = CanonicalFields {
+            protocol_version: PROTOCOL_VERSION,
+            object_type,
+            author_public_key_hex: &author_public_key_hex,
+            created_at,
+            expires_at,
+            ghost_scope,
+            payload,
+            references,
+        };
+        let bytes = canonical_bytes(&fields).unwrap();
+        let id = content_hash(&bytes);
+        let signature: Signature = signing_key.sign(&bytes);
+        SignedObjectRecord {
+            id,
+            object_type: object_type.into(),
+            author_public_key_hex,
+            created_at,
+            expires_at,
+            ghost_scope: ghost_scope.into(),
+            payload: payload.into(),
+            signature_hex: hex::encode(signature.to_bytes()),
+            references: references.map(String::from),
+        }
+    }
+
+    #[test]
+    fn reaction_and_retraction_round_trip() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let reaction = core
+            .create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone()))
+            .unwrap();
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed[0].reactions.len(), 1);
+        assert_eq!(feed[0].reactions[0].count, 1);
+
+        core.create_object("retraction".into(), "ghost-1".into(), "".into(), 60, Some(reaction.id.clone()))
+            .unwrap();
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert!(feed[0].reactions.is_empty(), "an active retraction must remove the reaction from the tally");
+    }
+
+    #[test]
+    fn react_retract_react_again_ends_up_counted() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+
+        let now = now_unix();
+        let first_reaction;
+        {
+            let state = core.inner.lock().unwrap();
+            first_reaction = create_object_at(&state, now, "reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone())).unwrap();
+        }
+        {
+            let state = core.inner.lock().unwrap();
+            create_object_at(&state, now + 1, "retraction".into(), "ghost-1".into(), "".into(), 60, Some(first_reaction.id.clone())).unwrap();
+        }
+        {
+            let state = core.inner.lock().unwrap();
+            create_object_at(&state, now + 2, "reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone())).unwrap();
+        }
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed[0].reactions.len(), 1);
+        assert_eq!(feed[0].reactions[0].count, 1, "react -> retract -> react again must end up counted");
+    }
+
+    #[test]
+    fn create_object_rejects_retraction_from_different_author() {
+        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core_a
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let reaction = core_a
+            .create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone()))
+            .unwrap();
+
+        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        core_b.ingest_object(reaction.clone()).unwrap();
+        let result = core_b.create_object("retraction".into(), "ghost-1".into(), "".into(), 60, Some(reaction.id));
+        assert!(result.is_err(), "core_b's identity differs from the reaction's author — it can't retract core_a's reaction");
+    }
+
+    #[test]
+    fn create_object_rejects_retraction_targeting_non_reaction() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let result = core.create_object("retraction".into(), "ghost-1".into(), "".into(), 60, Some(post.id));
+        assert!(result.is_err(), "a retraction must target a reaction, not a post");
+    }
+
+    #[test]
+    fn retraction_ttl_exactly_matches_target_reaction_regardless_of_requested_ttl() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+
+        let reaction = core
+            .create_object("reaction".into(), "ghost-1".into(), "👍".into(), 120, Some(post.id.clone()))
+            .unwrap();
+        let retraction = core
+            .create_object("retraction".into(), "ghost-1".into(), "".into(), 5, Some(reaction.id.clone()))
+            .unwrap();
+        assert_eq!(retraction.expires_at, reaction.expires_at, "a short requested ttl must be ignored in favor of an exact match");
+
+        let reaction2 = core
+            .create_object("reaction".into(), "ghost-1".into(), "❤️".into(), 60, Some(post.id.clone()))
+            .unwrap();
+        let retraction2 = core
+            .create_object("retraction".into(), "ghost-1".into(), "".into(), DEFAULT_MAX_TTL_SECONDS, Some(reaction2.id.clone()))
+            .unwrap();
+        assert_eq!(retraction2.expires_at, reaction2.expires_at, "a long requested ttl must also be ignored in favor of an exact match");
+    }
+
+    #[test]
+    fn feed_tally_ignores_forged_retraction_from_different_author_even_when_ingested() {
+        // A forged retraction can't be created through create_object (see
+        // create_object_rejects_retraction_from_different_author), but
+        // nothing stops a peer from hand-signing one and broadcasting it —
+        // ingest_object only checks signature/hash/expiry/ceiling, never
+        // cross-object authorization, so it still gets stored. The defense
+        // has to live in aggregation instead.
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let reaction = core
+            .create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone()))
+            .unwrap();
+
+        let mut csprng = OsRng;
+        let forger_key = SigningKey::generate(&mut csprng);
+        let forged_retraction = sign_record(
+            &forger_key, "retraction", "ghost-1", "", reaction.created_at + 1, reaction.expires_at, Some(&reaction.id),
+        );
+
+        let stored = core.ingest_object(forged_retraction).unwrap();
+        assert!(stored, "a validly-signed retraction still gets stored regardless of authorization");
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed[0].reactions.len(), 1);
+        assert_eq!(feed[0].reactions[0].count, 1, "a retraction from a different author than the reaction must not affect the tally");
+    }
+
+    #[test]
+    fn feed_tally_is_order_independent_across_two_devices() {
+        // Controlled, strictly-increasing timestamps rather than real
+        // create_object() calls: this test is specifically about ingest
+        // *order* not mattering, not about same-second created_at ties
+        // between reaction2 and retraction (an unrelated pair — see
+        // effective_event_for_instance's doc comment for why that specific
+        // tie has no structural resolution and would make this test
+        // legitimately flaky if left to real wall-clock timing).
+        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core_a
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let now = now_unix();
+        let reaction;
+        let retraction;
+        let reaction2;
+        {
+            let state = core_a.inner.lock().unwrap();
+            reaction = create_object_at(&state, now, "reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone())).unwrap();
+        }
+        {
+            let state = core_a.inner.lock().unwrap();
+            retraction = create_object_at(&state, now + 1, "retraction".into(), "ghost-1".into(), "".into(), 60, Some(reaction.id.clone())).unwrap();
+        }
+        {
+            let state = core_a.inner.lock().unwrap();
+            reaction2 = create_object_at(&state, now + 2, "reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone())).unwrap();
+        }
+
+        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        core_b.ingest_object(post.clone()).unwrap();
+        core_b.ingest_object(reaction.clone()).unwrap();
+        core_b.ingest_object(retraction.clone()).unwrap();
+        core_b.ingest_object(reaction2.clone()).unwrap();
+
+        let core_c = GhostNetCore::new(temp_db_path()).unwrap();
+        core_c.ingest_object(reaction2).unwrap();
+        core_c.ingest_object(post).unwrap();
+        core_c.ingest_object(retraction).unwrap();
+        core_c.ingest_object(reaction).unwrap();
+
+        let feed_b = core_b.feed("ghost-1".into()).unwrap();
+        let feed_c = core_c.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed_b[0].reactions.len(), 1);
+        assert_eq!(feed_c[0].reactions.len(), 1);
+        assert_eq!(feed_b[0].reactions[0].count, feed_c[0].reactions[0].count);
+        assert_eq!(feed_b[0].reactions[0].count, 1, "same objects, different arrival order, must still tally the same");
+    }
+
+    #[test]
+    fn feed_reaction_tally_counts_distinct_authors() {
+        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core_a
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        core_a
+            .create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone()))
+            .unwrap();
+
+        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        core_b.ingest_object(post.clone()).unwrap();
+        let reaction_b = core_b
+            .create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone()))
+            .unwrap();
+
+        core_a.ingest_object(reaction_b).unwrap();
+        let feed = core_a.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed[0].reactions.len(), 1);
+        assert_eq!(feed[0].reactions[0].count, 2);
+    }
+
+    #[test]
+    fn feed_reaction_tally_separates_by_type() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        core.create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone()))
+            .unwrap();
+        core.create_object("reaction".into(), "ghost-1".into(), "❤️".into(), 60, Some(post.id.clone()))
+            .unwrap();
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed[0].reactions.len(), 2);
+        let types: HashSet<String> = feed[0].reactions.iter().map(|t| t.reaction_type.clone()).collect();
+        assert!(types.contains("👍"));
+        assert!(types.contains("❤️"));
+    }
+
+    #[test]
+    fn feed_reaction_tally_output_order_is_deterministic() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        core.create_object("reaction".into(), "ghost-1".into(), "zzz".into(), 60, Some(post.id.clone()))
+            .unwrap();
+        core.create_object("reaction".into(), "ghost-1".into(), "aaa".into(), 60, Some(post.id.clone()))
+            .unwrap();
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        let types: Vec<_> = feed[0].reactions.iter().map(|t| t.reaction_type.clone()).collect();
+        assert_eq!(types, vec!["aaa".to_string(), "zzz".to_string()]);
+    }
+
+    #[test]
+    fn feed_reaction_on_a_comment_is_tallied_on_that_comment_not_the_post() {
+        // A reaction can target a comment exactly the way it targets a
+        // post — the parent-exists/unexpired rule from Milestone 3 was
+        // never post-specific — but until this the *read model* had no
+        // field to surface a comment's own tally through.
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let comment = core
+            .create_object("comment".into(), "ghost-1".into(), "a comment".into(), 60, Some(post.id.clone()))
+            .unwrap();
+        core.create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(comment.id.clone()))
+            .unwrap();
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert!(feed[0].reactions.is_empty(), "the post itself wasn't reacted to");
+        assert_eq!(feed[0].comments.len(), 1);
+        assert_eq!(feed[0].comments[0].reactions.len(), 1);
+        assert_eq!(feed[0].comments[0].reactions[0].reaction_type, "👍");
+        assert_eq!(feed[0].comments[0].reactions[0].count, 1);
+    }
+
+    #[test]
+    fn feed_reaction_on_a_nested_reply_is_tallied_at_the_right_depth() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let top_level_comment = core
+            .create_object("comment".into(), "ghost-1".into(), "depth0".into(), 60, Some(post.id.clone()))
+            .unwrap();
+        let nested_reply = core
+            .create_object("comment".into(), "ghost-1".into(), "depth1".into(), 60, Some(top_level_comment.id.clone()))
+            .unwrap();
+        core.create_object("reaction".into(), "ghost-1".into(), "❤️".into(), 60, Some(nested_reply.id.clone()))
+            .unwrap();
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed[0].comments.len(), 2);
+        let depth0_node = feed[0].comments.iter().find(|n| n.depth == 0).unwrap();
+        let depth1_node = feed[0].comments.iter().find(|n| n.depth == 1).unwrap();
+        assert!(depth0_node.reactions.is_empty(), "the top-level comment wasn't reacted to");
+        assert_eq!(depth1_node.reactions.len(), 1);
+        assert_eq!(depth1_node.reactions[0].reaction_type, "❤️");
+        assert_eq!(depth1_node.reactions[0].count, 1);
+    }
+
+    #[test]
+    fn un_react_works_on_a_comment_reaction_too() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let post = core
+            .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
+            .unwrap();
+        let comment = core
+            .create_object("comment".into(), "ghost-1".into(), "a comment".into(), 60, Some(post.id.clone()))
+            .unwrap();
+        let reaction = core
+            .create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(comment.id.clone()))
+            .unwrap();
+        core.create_object("retraction".into(), "ghost-1".into(), "".into(), 60, Some(reaction.id.clone()))
+            .unwrap();
+
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert!(
+            feed[0].comments[0].reactions.is_empty(),
+            "retracting a comment's reaction must work the same way as retracting a post's"
         );
     }
 }

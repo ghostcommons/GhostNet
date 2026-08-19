@@ -29,8 +29,9 @@ private enum TTLPreset: CaseIterable, Identifiable {
 /// Vertical-slice screen, not a real feed UI yet — proves Swift can create
 /// and list signed objects through the Rust core (Milestone 1), exchange
 /// them with nearby peers over BLE (Milestone 2), require a bounded TTL on
-/// everything created (Milestone 3), and now thread comments under their
-/// post (Milestone 4). See CLAUDE.md for the current milestone's
+/// everything created (Milestone 3), thread comments under their post
+/// (Milestone 4), and now react/un-react to a post, comment, or nested
+/// reply (Milestone 5). See CLAUDE.md for the current milestone's
 /// acceptance criteria.
 struct ContentView: View {
     @State private var store: GhostNetStore?
@@ -44,7 +45,25 @@ struct ContentView: View {
     /// shared field, so replying to a comment doesn't clobber the post's
     /// draft (or another comment's).
     @State private var commentDrafts: [String: String] = [:]
+    /// This device's own outstanding reaction id per (target id, reaction
+    /// type) — target being a post OR a comment/nested reply, both react
+    /// through the same `reactionRow(for:reactions:)`. What makes the
+    /// reaction button a real toggle (tap to react, tap again to
+    /// un-react) rather than only ever creating new reactions.
+    /// `ghostnet-core`'s tallies are aggregate only (count per type, not
+    /// per-author detail — see `GhostNetReactionTally`), so there's no way
+    /// to derive "did *I* react" from `feed()` alone; this has to be
+    /// tracked separately.
+    /// Known limitation, not silently glossed over: this is in-memory
+    /// only, so it doesn't survive an app relaunch. Post-relaunch, tapping
+    /// react again creates a harmless-but-redundant second reaction object
+    /// instead of resuming toggle state — the tally still only counts this
+    /// device once either way, since `ghostnet-core`'s aggregation keys on
+    /// (author, reaction_type) regardless of how many reaction objects
+    /// that author has outstanding.
+    @State private var myReactionIDs: [String: [String: String]] = [:]
 
+    private let reactionTypes = ["👍", "❤️", "😂"]
     private let ghostScope = "local-debug-ghost"
 
     var body: some View {
@@ -93,6 +112,8 @@ struct ContentView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
 
+                        reactionRow(for: feedPost.post.id, reactions: feedPost.reactions)
+
                         ForEach(feedPost.comments) { node in
                             HStack(alignment: .top, spacing: 4) {
                                 Spacer().frame(width: CGFloat(node.depth + 1) * 16)
@@ -102,6 +123,7 @@ struct ContentView: View {
                                     Text(node.comment.createdAt, style: .relative)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                    reactionRow(for: node.comment.id, reactions: node.reactions)
                                     replyBox(for: node.comment.id)
                                 }
                             }
@@ -143,6 +165,48 @@ struct ContentView: View {
             refreshFeed(using: store)
         } catch {
             errorMessage = "Failed to create post: \(error)"
+        }
+    }
+
+    /// One row of reaction buttons for a target — a post or a comment/
+    /// nested reply, reused wherever it's placed the same way
+    /// `replyBox(for:)` is. Tapping a type you haven't reacted with yet
+    /// reacts; tapping the same type again un-reacts, by retracting this
+    /// device's own previously-created reaction for that type (tracked in
+    /// `myReactionIDs`).
+    @ViewBuilder
+    private func reactionRow(for targetID: String, reactions: [GhostNetReactionTally]) -> some View {
+        HStack(spacing: 8) {
+            ForEach(reactionTypes, id: \.self) { type in
+                let isMine = myReactionIDs[targetID]?[type] != nil
+                Button("\(type) \(tallyCount(in: reactions, type: type))") {
+                    toggleReaction(type, on: targetID)
+                }
+                .buttonStyle(.bordered)
+                .tint(isMine ? .accentColor : .secondary)
+                .accessibilityIdentifier("reactionButton_\(type)")
+            }
+        }
+    }
+
+    private func tallyCount(in reactions: [GhostNetReactionTally], type: String) -> Int {
+        reactions.first(where: { $0.reactionType == type })?.count ?? 0
+    }
+
+    private func toggleReaction(_ type: String, on targetID: String) {
+        guard let store else { return }
+        do {
+            if let existingReactionID = myReactionIDs[targetID]?[type] {
+                _ = try store.createRetraction(ghostScope: ghostScope, reactionID: existingReactionID)
+                myReactionIDs[targetID]?[type] = nil
+            } else {
+                let record = try store.createReaction(
+                    ghostScope: ghostScope, reactionType: type, ttlSeconds: selectedTTL.seconds, parentID: targetID)
+                myReactionIDs[targetID, default: [:]][type] = record.id
+            }
+            refreshFeed(using: store)
+        } catch {
+            errorMessage = "Failed to react: \(error)"
         }
     }
 
