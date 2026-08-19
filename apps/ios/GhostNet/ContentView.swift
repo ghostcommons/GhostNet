@@ -39,8 +39,10 @@ struct ContentView: View {
     @State private var selectedTTL: TTLPreset = .oneDay
     @State private var errorMessage: String?
     @State private var connectedPeerCount: Int = 0
-    /// Per-post reply drafts, keyed by the post's id — one text field per
-    /// row in the feed, not one shared field.
+    /// Per-parent reply drafts, keyed by whichever post or comment id the
+    /// reply box belongs to — one text field per reply box, not one
+    /// shared field, so replying to a comment doesn't clobber the post's
+    /// draft (or another comment's).
     @State private var commentDrafts: [String: String] = [:]
 
     private let ghostScope = "local-debug-ghost"
@@ -100,19 +102,12 @@ struct ContentView: View {
                                     Text(node.comment.createdAt, style: .relative)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                    replyBox(for: node.comment.id)
                                 }
                             }
                         }
 
-                        HStack {
-                            TextField("Reply…", text: commentDraftBinding(for: feedPost.post.id))
-                                .textFieldStyle(.roundedBorder)
-                                .accessibilityIdentifier("commentTextField")
-                            Button("Reply") { createComment(on: feedPost.post.id) }
-                                .disabled((commentDrafts[feedPost.post.id] ?? "").isEmpty)
-                                .accessibilityIdentifier("commentButton")
-                        }
-                        .padding(.top, 2)
+                        replyBox(for: feedPost.post.id)
                     }
                 }
                 .accessibilityIdentifier("feedList")
@@ -151,20 +146,37 @@ struct ContentView: View {
         }
     }
 
-    private func commentDraftBinding(for postID: String) -> Binding<String> {
+    /// Reply box for one parent — a post (depth-0 replies) or a comment
+    /// (depth-1+ replies). Same box, same wiring pattern, reused wherever
+    /// it's placed, so the visual style stays identical regardless of
+    /// which parent it's attached to.
+    @ViewBuilder
+    private func replyBox(for parentID: String) -> some View {
+        HStack {
+            TextField("Reply…", text: commentDraftBinding(for: parentID))
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("commentTextField")
+            Button("Reply") { createComment(on: parentID) }
+                .disabled((commentDrafts[parentID] ?? "").isEmpty)
+                .accessibilityIdentifier("commentButton")
+        }
+        .padding(.top, 2)
+    }
+
+    private func commentDraftBinding(for parentID: String) -> Binding<String> {
         Binding(
-            get: { commentDrafts[postID, default: ""] },
-            set: { commentDrafts[postID] = $0 }
+            get: { commentDrafts[parentID, default: ""] },
+            set: { commentDrafts[parentID] = $0 }
         )
     }
 
-    private func createComment(on postID: String) {
+    private func createComment(on parentID: String) {
         guard let store else { return }
-        let text = commentDrafts[postID, default: ""]
+        let text = commentDrafts[parentID, default: ""]
         guard !text.isEmpty else { return }
         do {
-            _ = try store.createComment(ghostScope: ghostScope, text: text, ttlSeconds: selectedTTL.seconds, parentPostID: postID)
-            commentDrafts[postID] = ""
+            _ = try store.createComment(ghostScope: ghostScope, text: text, ttlSeconds: selectedTTL.seconds, parentID: parentID)
+            commentDrafts[parentID] = ""
             refreshFeed(using: store)
         } catch {
             errorMessage = "Failed to create comment: \(error)"

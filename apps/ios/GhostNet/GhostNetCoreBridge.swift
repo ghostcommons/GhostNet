@@ -84,16 +84,18 @@ final class GhostNetStore: GhostNetTransportDelegate {
         }
     }
 
-    /// Milestone 4: `parentPostID` is required — a comment always
-    /// references what it's about (`GhostNetCore` clamps its TTL to the
-    /// parent's remaining lifetime and rejects the call if the parent
-    /// isn't locally known and unexpired; see ghostnet-core's
+    /// Milestone 4: `parentID` is required — a comment always references
+    /// what it's about, which may be a post (a depth-0 reply) or another
+    /// comment (a depth-1+ reply — see `ContentView`'s per-comment reply
+    /// boxes). `GhostNetCore` clamps its TTL to the parent's remaining
+    /// lifetime and rejects the call if the parent isn't locally known and
+    /// unexpired; see ghostnet-core's
     /// `create_object_rejects_reference_to_unknown_local_object`).
-    func createComment(ghostScope: String, text: String, ttlSeconds: Int64, parentPostID: String) throws -> GhostNetObject {
+    func createComment(ghostScope: String, text: String, ttlSeconds: Int64, parentID: String) throws -> GhostNetObject {
         do {
             let record = try core.createObject(
                 objectType: "comment", ghostScope: ghostScope, payload: text,
-                ttlSeconds: ttlSeconds, references: parentPostID)
+                ttlSeconds: ttlSeconds, references: parentID)
             broadcast(record)
             return GhostNetObject(record: record)
         } catch {
