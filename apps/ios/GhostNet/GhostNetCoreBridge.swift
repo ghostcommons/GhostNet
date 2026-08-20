@@ -8,7 +8,18 @@ import Foundation
 // versions, only this file should need to change.
 
 enum GhostNetStoreError: Error {
+    /// Surfaced distinctly (not just as `.underlying`) so callers can
+    /// drive UI state off it directly — see `ContentView`'s Join/Leave
+    /// flow — rather than string-matching a generic error.
+    case notMember(String)
     case underlying(String)
+
+    static func wrapping(_ error: Error) -> GhostNetStoreError {
+        if case let GhostNetError.NotMember(scope) = error {
+            return .notMember(scope)
+        }
+        return .underlying(String(describing: error))
+    }
 }
 
 /// App-facing wrapper over the Rust core, plus (as of Milestone 2) the BLE
@@ -26,7 +37,13 @@ enum GhostNetStoreError: Error {
 final class GhostNetStore: GhostNetTransportDelegate {
     private let core: GhostNetCore
     private let transport: GhostNetTransport
-    private let ghostScope: String
+    /// Milestone 6: mutable, not fixed at `open` time — switching Ghosts
+    /// (leave old + join new) updates this so `didReceive`'s
+    /// "should I refresh the feed" check compares against whichever scope
+    /// is actually current, without tearing down and rebuilding the BLE
+    /// transport just because the displayed scope changed. Peer discovery
+    /// isn't scope-dependent; only what we do with received objects is.
+    var currentGhostScope: String
 
     /// Connected peer count, for the debug UI (concept doc §19: "peer
     /// discovery and a visible nearby-peer count"). Deliberately a plain
@@ -53,20 +70,44 @@ final class GhostNetStore: GhostNetTransportDelegate {
             let core = try GhostNetCore(dbPath: dbURL.path)
             return GhostNetStore(core: core, transport: transport, ghostScope: ghostScope)
         } catch {
-            throw GhostNetStoreError.underlying(String(describing: error))
+            throw GhostNetStoreError.wrapping(error)
         }
     }
 
     private init(core: GhostNetCore, transport: GhostNetTransport, ghostScope: String) {
         self.core = core
         self.transport = transport
-        self.ghostScope = ghostScope
+        self.currentGhostScope = ghostScope
         transport.delegate = self
         transport.start()
     }
 
     func identityPublicKeyHex() -> String {
         core.identity().publicKeyHex
+    }
+
+    /// Milestone 6: manual join/leave/switch — there's no physical Ghost
+    /// detection yet. `switch` isn't a separate core primitive; it's
+    /// `leaveGhost` on the old scope followed by `joinGhost` on the new
+    /// one, composed by the caller (`ContentView`).
+    func joinGhost(_ ghostScope: String) throws {
+        do {
+            try core.joinGhost(ghostScope: ghostScope)
+        } catch {
+            throw GhostNetStoreError.wrapping(error)
+        }
+    }
+
+    func leaveGhost(_ ghostScope: String) throws {
+        do {
+            try core.leaveGhost(ghostScope: ghostScope)
+        } catch {
+            throw GhostNetStoreError.wrapping(error)
+        }
+    }
+
+    func isMember(_ ghostScope: String) -> Bool {
+        core.isMember(ghostScope: ghostScope)
     }
 
     /// `ttlSeconds` is required — every GhostNet object must expire (see
@@ -80,7 +121,7 @@ final class GhostNetStore: GhostNetTransportDelegate {
             broadcast(record)
             return GhostNetObject(record: record)
         } catch {
-            throw GhostNetStoreError.underlying(String(describing: error))
+            throw GhostNetStoreError.wrapping(error)
         }
     }
 
@@ -99,7 +140,7 @@ final class GhostNetStore: GhostNetTransportDelegate {
             broadcast(record)
             return GhostNetObject(record: record)
         } catch {
-            throw GhostNetStoreError.underlying(String(describing: error))
+            throw GhostNetStoreError.wrapping(error)
         }
     }
 
@@ -114,7 +155,7 @@ final class GhostNetStore: GhostNetTransportDelegate {
             broadcast(record)
             return GhostNetObject(record: record)
         } catch {
-            throw GhostNetStoreError.underlying(String(describing: error))
+            throw GhostNetStoreError.wrapping(error)
         }
     }
 
@@ -134,7 +175,7 @@ final class GhostNetStore: GhostNetTransportDelegate {
             broadcast(record)
             return GhostNetObject(record: record)
         } catch {
-            throw GhostNetStoreError.underlying(String(describing: error))
+            throw GhostNetStoreError.wrapping(error)
         }
     }
 
@@ -144,7 +185,7 @@ final class GhostNetStore: GhostNetTransportDelegate {
         do {
             return try core.feed(ghostScope: ghostScope).map(GhostNetFeedPost.init(feedPost:))
         } catch {
-            throw GhostNetStoreError.underlying(String(describing: error))
+            throw GhostNetStoreError.wrapping(error)
         }
     }
 
@@ -172,7 +213,7 @@ final class GhostNetStore: GhostNetTransportDelegate {
             // and tampered_bytes_decode_but_fail_ingest tests.
             guard let record = try? decodeObject(bytes: bytes) else { return }
             guard let stored = try? core.ingestObject(record: record), stored else { return }
-            guard record.ghostScope == ghostScope else { return }
+            guard record.ghostScope == currentGhostScope else { return }
             DispatchQueue.main.async { [weak self] in
                 self?.onObjectsChanged?()
             }

@@ -535,6 +535,12 @@ public protocol GhostNetCoreProtocol : AnyObject {
      * already in your local feed. The new object's `expires_at` is then
      * clamped to `min(created_at + ttl_seconds, parent.expires_at)`, so a
      * comment/reaction can never outlive what it's about.
+     *
+     * Requires the caller to currently be a member of `ghost_scope` — see
+     * `join_ghost`. This check lives here, not in `create_object_at` (the
+     * internal, `now`-injectable helper this delegates to): membership is
+     * a production-authoring concern, not something the timestamp-control
+     * test seam needs to also simulate.
      */
     func createObject(objectType: String, ghostScope: String, payload: String, ttlSeconds: Int64, references: String?) throws  -> SignedObjectRecord
     
@@ -545,6 +551,10 @@ public protocol GhostNetCoreProtocol : AnyObject {
      * hardcoded out), newest first, each with its comments already
      * threaded and reactions already tallied. No ranking beyond recency
      * yet — that's a later milestone.
+     *
+     * Requires the caller to currently be a member of `ghost_scope` —
+     * leaving a Ghost ends live feed access immediately, even though
+     * cached objects for it are untouched (see `leave_ghost`).
      */
     func feed(ghostScope: String) throws  -> [FeedPost]
     
@@ -563,6 +573,31 @@ public protocol GhostNetCoreProtocol : AnyObject {
      * re-propagated to other peers.
      */
     func ingestObject(record: SignedObjectRecord) throws  -> Bool
+    
+    /**
+     * Whether this device currently considers itself a member of
+     * `ghost_scope`. `false` for a scope that's never been joined at all,
+     * same as one explicitly left.
+     */
+    func isMember(ghostScope: String)  -> Bool
+    
+    /**
+     * Join a Ghost — required before `feed()` or `create_object()` will
+     * work for that scope. Manual for now (there's no physical Ghost
+     * detection yet), not a stand-in for real membership semantics later.
+     */
+    func joinGhost(ghostScope: String) throws 
+    
+    /**
+     * Leave a Ghost — ends live feed access, but touches only
+     * `ghost_memberships`, never `objects`. Leaving is not expiry:
+     * already-cached objects and their TTLs are completely unaffected
+     * (docs/carry-ttl-scope-semantics.md's "leaving a Ghost is not the
+     * same as object expiry"). There's no separate "switch" primitive —
+     * switching Ghosts is `leave_ghost` on the old scope followed by
+     * `join_ghost` on the new one, composed by the caller.
+     */
+    func leaveGhost(ghostScope: String) throws 
     
     /**
      * Delete expired objects. Call periodically (e.g. on app foreground).
@@ -653,6 +688,12 @@ public convenience init(dbPath: String)throws  {
      * already in your local feed. The new object's `expires_at` is then
      * clamped to `min(created_at + ttl_seconds, parent.expires_at)`, so a
      * comment/reaction can never outlive what it's about.
+     *
+     * Requires the caller to currently be a member of `ghost_scope` — see
+     * `join_ghost`. This check lives here, not in `create_object_at` (the
+     * internal, `now`-injectable helper this delegates to): membership is
+     * a production-authoring concern, not something the timestamp-control
+     * test seam needs to also simulate.
      */
 open func createObject(objectType: String, ghostScope: String, payload: String, ttlSeconds: Int64, references: String?)throws  -> SignedObjectRecord {
     return try  FfiConverterTypeSignedObjectRecord.lift(try rustCallWithError(FfiConverterTypeGhostNetError.lift) {
@@ -673,6 +714,10 @@ open func createObject(objectType: String, ghostScope: String, payload: String, 
      * hardcoded out), newest first, each with its comments already
      * threaded and reactions already tallied. No ranking beyond recency
      * yet — that's a later milestone.
+     *
+     * Requires the caller to currently be a member of `ghost_scope` —
+     * leaving a Ghost ends live feed access immediately, even though
+     * cached objects for it are untouched (see `leave_ghost`).
      */
 open func feed(ghostScope: String)throws  -> [FeedPost] {
     return try  FfiConverterSequenceTypeFeedPost.lift(try rustCallWithError(FfiConverterTypeGhostNetError.lift) {
@@ -707,6 +752,47 @@ open func ingestObject(record: SignedObjectRecord)throws  -> Bool {
         FfiConverterTypeSignedObjectRecord.lower(record),$0
     )
 })
+}
+    
+    /**
+     * Whether this device currently considers itself a member of
+     * `ghost_scope`. `false` for a scope that's never been joined at all,
+     * same as one explicitly left.
+     */
+open func isMember(ghostScope: String) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_ghostnet_core_fn_method_ghostnetcore_is_member(self.uniffiClonePointer(),
+        FfiConverterString.lower(ghostScope),$0
+    )
+})
+}
+    
+    /**
+     * Join a Ghost — required before `feed()` or `create_object()` will
+     * work for that scope. Manual for now (there's no physical Ghost
+     * detection yet), not a stand-in for real membership semantics later.
+     */
+open func joinGhost(ghostScope: String)throws  {try rustCallWithError(FfiConverterTypeGhostNetError.lift) {
+    uniffi_ghostnet_core_fn_method_ghostnetcore_join_ghost(self.uniffiClonePointer(),
+        FfiConverterString.lower(ghostScope),$0
+    )
+}
+}
+    
+    /**
+     * Leave a Ghost — ends live feed access, but touches only
+     * `ghost_memberships`, never `objects`. Leaving is not expiry:
+     * already-cached objects and their TTLs are completely unaffected
+     * (docs/carry-ttl-scope-semantics.md's "leaving a Ghost is not the
+     * same as object expiry"). There's no separate "switch" primitive —
+     * switching Ghosts is `leave_ghost` on the old scope followed by
+     * `join_ghost` on the new one, composed by the caller.
+     */
+open func leaveGhost(ghostScope: String)throws  {try rustCallWithError(FfiConverterTypeGhostNetError.lift) {
+    uniffi_ghostnet_core_fn_method_ghostnetcore_leave_ghost(self.uniffiClonePointer(),
+        FfiConverterString.lower(ghostScope),$0
+    )
+}
 }
     
     /**
@@ -1229,6 +1315,15 @@ public enum GhostNetError {
     )
     case InvalidObject(String
     )
+    /**
+     * Returned by `feed()` and `create_object()` when the caller isn't
+     * currently a member of the given `ghost_scope` — see Milestone 6 /
+     * docs/carry-ttl-scope-semantics.md's storage/propagation/visibility
+     * split. Never returned by `ingest_object`, which stays ungated by
+     * membership on purpose: storage must never depend on membership.
+     */
+    case NotMember(String
+    )
 }
 
 
@@ -1252,6 +1347,9 @@ public struct FfiConverterTypeGhostNetError: FfiConverterRustBuffer {
             try FfiConverterString.read(from: &buf)
             )
         case 3: return .InvalidObject(
+            try FfiConverterString.read(from: &buf)
+            )
+        case 4: return .NotMember(
             try FfiConverterString.read(from: &buf)
             )
 
@@ -1278,6 +1376,11 @@ public struct FfiConverterTypeGhostNetError: FfiConverterRustBuffer {
         
         case let .InvalidObject(v1):
             writeInt(&buf, Int32(3))
+            FfiConverterString.write(v1, into: &buf)
+            
+        
+        case let .NotMember(v1):
+            writeInt(&buf, Int32(4))
             FfiConverterString.write(v1, into: &buf)
             
         }
@@ -1444,16 +1547,25 @@ private var initializationResult: InitializationResult = {
     if (uniffi_ghostnet_core_checksum_func_encode_object() != 18449) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_create_object() != 53978) {
+    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_create_object() != 13201) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_feed() != 55254) {
+    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_feed() != 32981) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ghostnet_core_checksum_method_ghostnetcore_identity() != 4774) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ghostnet_core_checksum_method_ghostnetcore_ingest_object() != 3207) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_is_member() != 59696) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_join_ghost() != 23538) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_ghostnet_core_checksum_method_ghostnetcore_leave_ghost() != 24988) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_ghostnet_core_checksum_method_ghostnetcore_purge_expired() != 3128) {

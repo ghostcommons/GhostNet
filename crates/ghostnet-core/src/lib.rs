@@ -56,6 +56,19 @@
 //! deterministic but arbitrary `(created_at, id)` comparison only between
 //! genuinely unrelated events, which has no structural resolution
 //! available.
+//!
+//! Milestone 6 added Ghost membership: `join_ghost`/`leave_ghost`/
+//! `is_member`, backed by a new `ghost_memberships` table, gate the
+//! *public* `feed()` and `create_object()` with a `GhostNetError::NotMember`
+//! error — but not `create_object_at` (the internal, `now`-injectable test
+//! seam) and not `ingest_object`, which stays fully ungated by membership
+//! on purpose: storage must never depend on membership
+//! (docs/carry-ttl-scope-semantics.md's storage/propagation/visibility
+//! independence). `leave_ghost` touches only `ghost_memberships`, never
+//! `objects` — leaving a Ghost is not the same as an object expiring, and
+//! cached objects/their TTLs are completely unaffected by it. There's no
+//! `switch_ghost` primitive; switching is `leave_ghost` then `join_ghost`,
+//! composed by the caller (`ContentView.swift`'s picker `onChange`).
 
 uniffi::setup_scaffolding!();
 
@@ -110,6 +123,13 @@ pub enum GhostNetError {
     Crypto(String),
     #[error("invalid object: {0}")]
     InvalidObject(String),
+    /// Returned by `feed()` and `create_object()` when the caller isn't
+    /// currently a member of the given `ghost_scope` — see Milestone 6 /
+    /// docs/carry-ttl-scope-semantics.md's storage/propagation/visibility
+    /// split. Never returned by `ingest_object`, which stays ungated by
+    /// membership on purpose: storage must never depend on membership.
+    #[error("not a member of ghost: {0}")]
+    NotMember(String),
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -284,6 +304,11 @@ impl GhostNetCore {
             CREATE TABLE IF NOT EXISTS identity (
                 id INTEGER PRIMARY KEY CHECK (id = 0),
                 signing_key_bytes BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ghost_memberships (
+                ghost_scope TEXT PRIMARY KEY,
+                is_member INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
             );",
         )
         .map_err(|e| GhostNetError::Storage(e.to_string()))?;
@@ -317,6 +342,34 @@ impl GhostNetCore {
         }
     }
 
+    /// Join a Ghost — required before `feed()` or `create_object()` will
+    /// work for that scope. Manual for now (there's no physical Ghost
+    /// detection yet), not a stand-in for real membership semantics later.
+    pub fn join_ghost(&self, ghost_scope: String) -> Result<(), GhostNetError> {
+        let state = self.inner.lock().expect("core mutex poisoned");
+        set_membership(&state.db, &ghost_scope, true)
+    }
+
+    /// Leave a Ghost — ends live feed access, but touches only
+    /// `ghost_memberships`, never `objects`. Leaving is not expiry:
+    /// already-cached objects and their TTLs are completely unaffected
+    /// (docs/carry-ttl-scope-semantics.md's "leaving a Ghost is not the
+    /// same as object expiry"). There's no separate "switch" primitive —
+    /// switching Ghosts is `leave_ghost` on the old scope followed by
+    /// `join_ghost` on the new one, composed by the caller.
+    pub fn leave_ghost(&self, ghost_scope: String) -> Result<(), GhostNetError> {
+        let state = self.inner.lock().expect("core mutex poisoned");
+        set_membership(&state.db, &ghost_scope, false)
+    }
+
+    /// Whether this device currently considers itself a member of
+    /// `ghost_scope`. `false` for a scope that's never been joined at all,
+    /// same as one explicitly left.
+    pub fn is_member(&self, ghost_scope: String) -> bool {
+        let state = self.inner.lock().expect("core mutex poisoned");
+        is_member_of(&state.db, &ghost_scope)
+    }
+
     /// Author, sign, and persist a new object locally.
     ///
     /// `ttl_seconds` is required and must be in
@@ -330,6 +383,12 @@ impl GhostNetCore {
     /// already in your local feed. The new object's `expires_at` is then
     /// clamped to `min(created_at + ttl_seconds, parent.expires_at)`, so a
     /// comment/reaction can never outlive what it's about.
+    ///
+    /// Requires the caller to currently be a member of `ghost_scope` — see
+    /// `join_ghost`. This check lives here, not in `create_object_at` (the
+    /// internal, `now`-injectable helper this delegates to): membership is
+    /// a production-authoring concern, not something the timestamp-control
+    /// test seam needs to also simulate.
     pub fn create_object(
         &self,
         object_type: String,
@@ -339,6 +398,9 @@ impl GhostNetCore {
         references: Option<String>,
     ) -> Result<SignedObjectRecord, GhostNetError> {
         let state = self.inner.lock().expect("core mutex poisoned");
+        if !is_member_of(&state.db, &ghost_scope) {
+            return Err(GhostNetError::NotMember(ghost_scope));
+        }
         create_object_at(&state, now_unix(), object_type, ghost_scope, payload, ttl_seconds, references)
     }
 
@@ -389,8 +451,15 @@ impl GhostNetCore {
     /// hardcoded out), newest first, each with its comments already
     /// threaded and reactions already tallied. No ranking beyond recency
     /// yet — that's a later milestone.
+    ///
+    /// Requires the caller to currently be a member of `ghost_scope` —
+    /// leaving a Ghost ends live feed access immediately, even though
+    /// cached objects for it are untouched (see `leave_ghost`).
     pub fn feed(&self, ghost_scope: String) -> Result<Vec<FeedPost>, GhostNetError> {
         let state = self.inner.lock().expect("core mutex poisoned");
+        if !is_member_of(&state.db, &ghost_scope) {
+            return Err(GhostNetError::NotMember(ghost_scope));
+        }
         let now = now_unix();
         let mut stmt = state
             .db
@@ -715,6 +784,26 @@ fn consider_event<'a>(latest: &mut Option<(i64, &'a str, bool)>, created_at: i64
     }
 }
 
+fn set_membership(db: &Connection, ghost_scope: &str, is_member: bool) -> Result<(), GhostNetError> {
+    db.execute(
+        "INSERT INTO ghost_memberships (ghost_scope, is_member, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(ghost_scope) DO UPDATE SET is_member = excluded.is_member, updated_at = excluded.updated_at",
+        rusqlite::params![ghost_scope, is_member as i64, now_unix()],
+    )
+    .map_err(|e| GhostNetError::Storage(e.to_string()))?;
+    Ok(())
+}
+
+fn is_member_of(db: &Connection, ghost_scope: &str) -> bool {
+    db.query_row(
+        "SELECT is_member FROM ghost_memberships WHERE ghost_scope = ?1",
+        [ghost_scope],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(false)
+}
+
 fn lookup_local_object(db: &Connection, id: &str) -> Result<Option<SignedObjectRecord>, GhostNetError> {
     db.query_row(
         "SELECT id, object_type, author_public_key_hex, created_at, expires_at, ghost_scope, payload, signature_hex, references_id
@@ -842,6 +931,18 @@ mod tests {
         )
     }
 
+    /// Most tests just need one core, already a member of one scope, so
+    /// `feed()`/`create_object()` work without every test having to spell
+    /// out its own `join_ghost` call. Tests exercising membership itself,
+    /// multiple scopes, or `ingest_object` without ever calling `feed()`
+    /// (which stays ungated by membership) construct a core directly
+    /// instead.
+    fn new_joined_core(ghost_scope: &str) -> Arc<GhostNetCore> {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        core.join_ghost(ghost_scope.into()).unwrap();
+        core
+    }
+
     #[test]
     fn identity_is_stable_across_reopen() {
         let path = temp_db_path();
@@ -855,7 +956,7 @@ mod tests {
 
     #[test]
     fn create_and_feed_roundtrip() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         core.create_object("post".into(), "ghost-1".into(), "hello ghost".into(), 3600, None)
             .unwrap();
         let feed = core.feed("ghost-1".into()).unwrap();
@@ -866,7 +967,8 @@ mod tests {
 
     #[test]
     fn feed_is_scoped_per_ghost() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
+        core.join_ghost("ghost-2".into()).unwrap();
         core.create_object("post".into(), "ghost-1".into(), "in scope".into(), 3600, None)
             .unwrap();
         core.create_object("post".into(), "ghost-2".into(), "other ghost".into(), 3600, None)
@@ -881,8 +983,10 @@ mod tests {
         // ttl_seconds must be positive now, so "already expired at
         // creation" is simulated via create_object_at with a `now` in the
         // past, not a negative ttl (create_object itself rejects those —
-        // see ttl_below_minimum_rejected).
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        // see ttl_below_minimum_rejected). create_object_at bypasses
+        // membership gating (it's not the public entry point), but the
+        // feed() call below still needs it.
+        let core = new_joined_core("ghost-1");
         {
             let state = core.inner.lock().unwrap();
             create_object_at(&state, now_unix() - 100, "post".into(), "ghost-1".into(), "short lived".into(), 1, None)
@@ -906,12 +1010,15 @@ mod tests {
 
     #[test]
     fn tampered_payload_fails_ingest() {
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let mut record = core_a
             .create_object("post".into(), "ghost-1".into(), "original".into(), 3600, None)
             .unwrap();
         record.payload = "tampered".into();
 
+        // core_b never calls feed()/create_object() here, just
+        // ingest_object directly, so it doesn't need to join anything —
+        // ingest_object stays ungated by membership on purpose.
         let core_b = GhostNetCore::new(temp_db_path()).unwrap();
         let result = core_b.ingest_object(record);
         assert!(result.is_err(), "tampering with the payload must invalidate the content hash");
@@ -923,7 +1030,7 @@ mod tests {
         // specifically is signature-covered, i.e. a relay can't extend an
         // object's lifetime in transit (docs/carry-ttl-scope-semantics.md:
         // "attention must never make it live longer").
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let mut record = core_a
             .create_object("post".into(), "ghost-1".into(), "original".into(), 3600, None)
             .unwrap();
@@ -936,7 +1043,7 @@ mod tests {
 
     #[test]
     fn valid_object_ingests_once_and_dedupes() {
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let record = core_a
             .create_object("post".into(), "ghost-1".into(), "shared".into(), 3600, None)
             .unwrap();
@@ -963,7 +1070,7 @@ mod tests {
             .unwrap()
         };
 
-        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_b = new_joined_core("ghost-1");
         let stored = core_b.ingest_object(record).unwrap();
         assert!(!stored);
         assert!(core_b.feed("ghost-1".into()).unwrap().is_empty());
@@ -971,7 +1078,7 @@ mod tests {
 
     #[test]
     fn wire_encode_decode_roundtrips() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let record = core
             .create_object("post".into(), "ghost-1".into(), "over the air".into(), 3600, None)
             .unwrap();
@@ -989,7 +1096,7 @@ mod tests {
         // Proves the full loop a transport layer relies on: encode on the
         // sender, decode on the receiver, then ingest_object still does real
         // signature verification — decode_object itself proves nothing.
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let record = core_a
             .create_object("post".into(), "ghost-1".into(), "via BLE".into(), 3600, None)
             .unwrap();
@@ -997,7 +1104,7 @@ mod tests {
         let bytes = encode_object(record).unwrap();
         let decoded = decode_object(bytes).unwrap();
 
-        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_b = new_joined_core("ghost-1");
         let stored = core_b.ingest_object(decoded).unwrap();
         assert!(stored);
         assert_eq!(core_b.feed("ghost-1".into()).unwrap()[0].post.payload, "via BLE");
@@ -1009,7 +1116,7 @@ mod tests {
         // this proves ingest_object is still the real gate even when the
         // tampering happens after the wire hop, not before it (see
         // tampered_payload_fails_ingest for the pre-encode case).
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let record = core_a
             .create_object("post".into(), "ghost-1".into(), "original".into(), 3600, None)
             .unwrap();
@@ -1030,14 +1137,16 @@ mod tests {
 
     #[test]
     fn ttl_below_minimum_rejected() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        // Joined first so this fails for the TTL reason it's testing, not
+        // because of membership gating.
+        let core = new_joined_core("ghost-1");
         let result = core.create_object("post".into(), "ghost-1".into(), "x".into(), 0, None);
         assert!(result.is_err(), "an object can't be born already-dead");
     }
 
     #[test]
     fn ttl_above_ceiling_rejected() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let result = core.create_object(
             "post".into(), "ghost-1".into(), "x".into(), DEFAULT_MAX_TTL_SECONDS + 1, None,
         );
@@ -1045,8 +1154,85 @@ mod tests {
     }
 
     #[test]
-    fn references_field_round_trips_over_wire() {
+    fn create_object_fails_with_not_member_when_not_joined() {
         let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let result = core.create_object("post".into(), "ghost-1".into(), "x".into(), 3600, None);
+        assert!(matches!(result, Err(GhostNetError::NotMember(scope)) if scope == "ghost-1"));
+    }
+
+    #[test]
+    fn feed_fails_with_not_member_when_not_joined() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let result = core.feed("ghost-1".into());
+        assert!(matches!(result, Err(GhostNetError::NotMember(scope)) if scope == "ghost-1"));
+    }
+
+    #[test]
+    fn leave_ghost_revokes_feed_access_but_preserves_objects_and_their_ttls() {
+        let core = new_joined_core("ghost-1");
+        let record = core
+            .create_object("post".into(), "ghost-1".into(), "hello".into(), 3600, None)
+            .unwrap();
+        assert!(core.feed("ghost-1".into()).is_ok());
+
+        core.leave_ghost("ghost-1".into()).unwrap();
+
+        assert!(
+            matches!(core.feed("ghost-1".into()), Err(GhostNetError::NotMember(_))),
+            "leaving must end live feed access immediately"
+        );
+        assert!(!core.is_member("ghost-1".into()));
+
+        // leave_ghost must not have touched the objects table at all —
+        // look the row up directly rather than through feed() (which is
+        // now correctly inaccessible).
+        let state = core.inner.lock().unwrap();
+        let still_cached = lookup_local_object(&state.db, &record.id).unwrap();
+        drop(state);
+        let still_cached = still_cached.expect("leaving a Ghost must not delete its cached objects");
+        assert_eq!(still_cached.expires_at, record.expires_at, "leaving must not touch TTL either");
+    }
+
+    #[test]
+    fn rejoining_restores_access_to_still_cached_objects() {
+        let core = new_joined_core("ghost-1");
+        core.create_object("post".into(), "ghost-1".into(), "still here".into(), 3600, None)
+            .unwrap();
+        core.leave_ghost("ghost-1".into()).unwrap();
+        assert!(core.feed("ghost-1".into()).is_err());
+
+        core.join_ghost("ghost-1".into()).unwrap();
+        let feed = core.feed("ghost-1".into()).unwrap();
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].post.payload, "still here");
+    }
+
+    #[test]
+    fn is_member_is_false_for_a_scope_that_was_never_joined() {
+        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        assert!(!core.is_member("never-joined-ghost".into()));
+    }
+
+    #[test]
+    fn switching_is_leave_then_join_and_old_scope_becomes_inaccessible() {
+        // No dedicated core primitive for "switch" — this is exactly the
+        // leave-then-join composition the caller (Swift) performs.
+        let core = new_joined_core("concert-ghost");
+        core.create_object("post".into(), "concert-ghost".into(), "at the show".into(), 3600, None)
+            .unwrap();
+
+        core.leave_ghost("concert-ghost".into()).unwrap();
+        core.join_ghost("train-ghost".into()).unwrap();
+
+        assert!(!core.is_member("concert-ghost".into()));
+        assert!(core.is_member("train-ghost".into()));
+        assert!(matches!(core.feed("concert-ghost".into()), Err(GhostNetError::NotMember(_))));
+        assert!(core.feed("train-ghost".into()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn references_field_round_trips_over_wire() {
+        let core = new_joined_core("ghost-1");
         let parent = core
             .create_object("post".into(), "ghost-1".into(), "parent".into(), 3600, None)
             .unwrap();
@@ -1062,7 +1248,7 @@ mod tests {
 
     #[test]
     fn tampered_references_fails_ingest() {
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let parent = core_a
             .create_object("post".into(), "ghost-1".into(), "parent".into(), 3600, None)
             .unwrap();
@@ -1086,7 +1272,7 @@ mod tests {
         // A comment may legitimately arrive before its post over BLE —
         // ingest_object must not require the referenced object to already
         // exist locally (that check is authoring-time only).
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let parent = core_a
             .create_object("post".into(), "ghost-1".into(), "parent".into(), 3600, None)
             .unwrap();
@@ -1102,7 +1288,7 @@ mod tests {
 
     #[test]
     fn create_object_rejects_reference_to_unknown_local_object() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let result = core.create_object(
             "comment".into(), "ghost-1".into(), "orphaned".into(), 60, Some("nonexistent-id".into()),
         );
@@ -1111,7 +1297,7 @@ mod tests {
 
     #[test]
     fn create_object_rejects_reference_to_expired_local_object() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let parent = {
             let state = core.inner.lock().unwrap();
             create_object_at(&state, now_unix() - 100, "post".into(), "ghost-1".into(), "will be expired".into(), 1, None)
@@ -1123,7 +1309,7 @@ mod tests {
 
     #[test]
     fn child_ttl_is_clamped_to_parent_remaining_lifetime() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let parent = core
             .create_object("post".into(), "ghost-1".into(), "short parent".into(), 60, None)
             .unwrap();
@@ -1135,7 +1321,7 @@ mod tests {
 
     #[test]
     fn child_ttl_uses_requested_value_when_shorter_than_parent() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let parent = core
             .create_object("post".into(), "ghost-1".into(), "long parent".into(), DEFAULT_MAX_TTL_SECONDS, None)
             .unwrap();
@@ -1152,7 +1338,7 @@ mod tests {
         // "attention may make an object travel farther, but attention must
         // never make it live longer." Simulates 3 relay hops and asserts
         // created_at/expires_at are byte-identical at every hop.
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let original = core_a
             .create_object("post".into(), "ghost-1".into(), "well-traveled".into(), 3600, None)
             .unwrap();
@@ -1235,6 +1421,7 @@ mod tests {
         }
 
         let core = GhostNetCore::new(path).unwrap();
+        core.join_ghost("ghost-1".into()).unwrap();
         let parent = core
             .create_object("post".into(), "ghost-1".into(), "post-migration".into(), 3600, None)
             .unwrap();
@@ -1271,6 +1458,7 @@ mod tests {
         }
 
         let core = GhostNetCore::new(path).unwrap();
+        core.join_ghost("ghost-1".into()).unwrap();
         let feed = core.feed("ghost-1".into()).unwrap();
         assert!(
             feed.iter().all(|r| r.post.id != "legacy-1"),
@@ -1280,7 +1468,7 @@ mod tests {
 
     #[test]
     fn feed_threads_nested_replies_with_correct_depth() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1304,7 +1492,7 @@ mod tests {
 
     #[test]
     fn feed_orders_sibling_comments_by_created_at() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1322,7 +1510,7 @@ mod tests {
 
     #[test]
     fn feed_thread_respects_max_comment_depth() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1385,7 +1573,7 @@ mod tests {
 
     #[test]
     fn feed_hides_orphaned_comment_until_parent_ingested() {
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let post = core_a
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1393,7 +1581,7 @@ mod tests {
             .create_object("comment".into(), "ghost-1".into(), "comment".into(), 60, Some(post.id.clone()))
             .unwrap();
 
-        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_b = new_joined_core("ghost-1");
         core_b.ingest_object(comment.clone()).unwrap();
         assert!(
             core_b.feed("ghost-1".into()).unwrap().is_empty(),
@@ -1409,7 +1597,7 @@ mod tests {
 
     #[test]
     fn feed_top_level_items_are_defined_by_missing_references_not_object_type() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         core.create_object("notice".into(), "ghost-1".into(), "a future top-level type".into(), 3600, None)
             .unwrap();
         let feed = core.feed("ghost-1".into()).unwrap();
@@ -1419,7 +1607,7 @@ mod tests {
 
     #[test]
     fn feed_ignores_non_comment_children_for_now() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1475,7 +1663,7 @@ mod tests {
 
     #[test]
     fn reaction_and_retraction_round_trip() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1496,7 +1684,7 @@ mod tests {
 
     #[test]
     fn react_retract_react_again_ends_up_counted() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1523,7 +1711,7 @@ mod tests {
 
     #[test]
     fn create_object_rejects_retraction_from_different_author() {
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let post = core_a
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1531,7 +1719,9 @@ mod tests {
             .create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone()))
             .unwrap();
 
-        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        // Joined so this fails for the author-mismatch reason it's
+        // testing, not because core_b isn't a member.
+        let core_b = new_joined_core("ghost-1");
         core_b.ingest_object(reaction.clone()).unwrap();
         let result = core_b.create_object("retraction".into(), "ghost-1".into(), "".into(), 60, Some(reaction.id));
         assert!(result.is_err(), "core_b's identity differs from the reaction's author — it can't retract core_a's reaction");
@@ -1539,7 +1729,7 @@ mod tests {
 
     #[test]
     fn create_object_rejects_retraction_targeting_non_reaction() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1549,7 +1739,7 @@ mod tests {
 
     #[test]
     fn retraction_ttl_exactly_matches_target_reaction_regardless_of_requested_ttl() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1579,7 +1769,7 @@ mod tests {
         // ingest_object only checks signature/hash/expiry/ceiling, never
         // cross-object authorization, so it still gets stored. The defense
         // has to live in aggregation instead.
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1610,7 +1800,7 @@ mod tests {
         // effective_event_for_instance's doc comment for why that specific
         // tie has no structural resolution and would make this test
         // legitimately flaky if left to real wall-clock timing).
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let post = core_a
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1631,13 +1821,13 @@ mod tests {
             reaction2 = create_object_at(&state, now + 2, "reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone())).unwrap();
         }
 
-        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_b = new_joined_core("ghost-1");
         core_b.ingest_object(post.clone()).unwrap();
         core_b.ingest_object(reaction.clone()).unwrap();
         core_b.ingest_object(retraction.clone()).unwrap();
         core_b.ingest_object(reaction2.clone()).unwrap();
 
-        let core_c = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_c = new_joined_core("ghost-1");
         core_c.ingest_object(reaction2).unwrap();
         core_c.ingest_object(post).unwrap();
         core_c.ingest_object(retraction).unwrap();
@@ -1653,7 +1843,7 @@ mod tests {
 
     #[test]
     fn feed_reaction_tally_counts_distinct_authors() {
-        let core_a = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_a = new_joined_core("ghost-1");
         let post = core_a
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1661,7 +1851,7 @@ mod tests {
             .create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone()))
             .unwrap();
 
-        let core_b = GhostNetCore::new(temp_db_path()).unwrap();
+        let core_b = new_joined_core("ghost-1");
         core_b.ingest_object(post.clone()).unwrap();
         let reaction_b = core_b
             .create_object("reaction".into(), "ghost-1".into(), "👍".into(), 60, Some(post.id.clone()))
@@ -1675,7 +1865,7 @@ mod tests {
 
     #[test]
     fn feed_reaction_tally_separates_by_type() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1693,7 +1883,7 @@ mod tests {
 
     #[test]
     fn feed_reaction_tally_output_order_is_deterministic() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1713,7 +1903,7 @@ mod tests {
         // post — the parent-exists/unexpired rule from Milestone 3 was
         // never post-specific — but until this the *read model* had no
         // field to surface a comment's own tally through.
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1733,7 +1923,7 @@ mod tests {
 
     #[test]
     fn feed_reaction_on_a_nested_reply_is_tallied_at_the_right_depth() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
@@ -1758,7 +1948,7 @@ mod tests {
 
     #[test]
     fn un_react_works_on_a_comment_reaction_too() {
-        let core = GhostNetCore::new(temp_db_path()).unwrap();
+        let core = new_joined_core("ghost-1");
         let post = core
             .create_object("post".into(), "ghost-1".into(), "post".into(), 3600, None)
             .unwrap();
