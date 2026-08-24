@@ -23,7 +23,7 @@ This document translates the GhostNet product concept into an initial implementa
 
 | Layer | Choice | Reason |
 |---|---|---|
-| iOS application | Swift + SwiftUI | Maximum access to Apple peer-networking, lifecycle, media, background APIs |
+| Apple applications (iOS + macOS) | Swift + SwiftUI, one shared codebase / two native targets (`apps/apple/`, bitchat-style) | Maximum access to Apple peer-networking, lifecycle, media, background APIs; macOS reached full feature parity 2026-08-23 |
 | Android application | Kotlin + Jetpack Compose | Native control of Android Wi-Fi/Bluetooth/networking and media APIs (later) |
 | Shared protocol/runtime | Rust | Single implementation of objects, sync, identity, replication, ranking, Ghost logic, crypto-facing logic |
 | Rust bindings | UniFFI | Expose a stable shared core to Swift (and later Kotlin) |
@@ -42,7 +42,7 @@ This document translates the GhostNet product concept into an initial implementa
 ```
 ┌─────────────────────────────────────────────┐
 │               GhostNet Apps                 │
-│     iOS: SwiftUI      (Android: Compose, later) │
+│  iOS + macOS: SwiftUI  (Android: Compose, later) │
 ├─────────────────────────────────────────────┤
 │             Native Platform Layer            │
 │ discovery • permissions • lifecycle • media  │
@@ -64,7 +64,7 @@ This document translates the GhostNet product concept into an initial implementa
 ```
 ghostnet/
 ├── apps/
-│   └── ios/                # Xcode project (create locally; scaffolded Swift sources live here)
+│   └── apple/               # one Xcode project, two native targets (iOS + macOS), shared Swift sources
 ├── crates/
 │   └── ghostnet-core/       # object model, identity, sync, TTL, ranking, SQLite, UniFFI exports
 ├── protocol/
@@ -75,7 +75,7 @@ ghostnet/
 └── docs/                    # this document, concept doc, bitchat lift plan
 ```
 
-Android (`apps/android/`) and a second `ghostnet-transport` crate are deliberately not scaffolded yet — iOS-only for now, per current milestone.
+Android (`apps/android/`) and a second `ghostnet-transport` crate are deliberately not scaffolded yet — Apple platforms (iOS + macOS) only for now, per current milestone.
 
 ## 5–9. Rust core, native layer, object model, storage, sync
 
@@ -99,7 +99,7 @@ No `GET /feed` endpoint. Feed candidates come from the local object store → el
 
 ## 16–22. Ghost lifecycle, moderation, testing, phases
 
-Unchanged from the original spec — not re-derived here. See the phase table below, adjusted for the iOS-only decision.
+Unchanged from the original spec — not re-derived here. See the phase table below, adjusted for the Apple-platforms-first decision (iOS + macOS, Android later).
 
 | Phase | Exit condition |
 |---|---|

@@ -4,9 +4,9 @@ Read `docs/GhostNet_Concept.md` and `docs/GhostNet_Implementation.md` before mak
 
 ## Current phase
 
-**iOS-only, Phase 3 (text social layer).** No Android work yet. No Rust cross-compilation for Android yet.
+**Apple platforms (iOS + macOS), Phase 3 (text social layer).** One shared Swift codebase, two native targets — not a duplicate app, see `apps/apple/README.md` — structured after bitchat's own multi-target layout. No Android work yet. No Rust cross-compilation for Android yet.
 
-Phase 1 (core skeleton: Rust core validates/stores an object → SQLite → SwiftUI renders it) and Phase 2 (BLE discovery → real-device object exchange, single-hop, no relay, Noise-encrypted) are both done — verified on real hardware (Phase 1: 2026-08-14; Phase 2: 2026-08-17, iPhone + iPad, including the Noise encryption pass). See `README.md` and `apps/ios/README.md` for current, maintained status — don't rely on this file for milestone tracking, it goes stale.
+Phase 1 (core skeleton: Rust core validates/stores an object → SQLite → SwiftUI renders it) and Phase 2 (BLE discovery → real-device object exchange, single-hop, no relay, Noise-encrypted) are both done — verified on real hardware (Phase 1: 2026-08-14; Phase 2: 2026-08-17, iPhone + iPad, including the Noise encryption pass). macOS support (full feature parity through Milestone 6, on the same shared codebase) landed 2026-08-23. See `README.md` and `apps/apple/README.md` for current, maintained status — don't rely on this file for milestone tracking, it goes stale.
 
 The current goal is Phase 3, per `docs/GhostNet_Implementation.md`'s phase table: posts, comments, reactions, ephemeral pseudonyms, TTL, local feed. Not media, not multi-hop relay yet.
 

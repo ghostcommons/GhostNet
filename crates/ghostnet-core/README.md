@@ -30,12 +30,12 @@ cargo build --lib
 cargo run --features=uniffi/cli --bin uniffi-bindgen generate \
   --library ../../target/debug/libghostnet_core.dylib \
   --language swift \
-  --out-dir ../../apps/ios/Generated
+  --out-dir ../../apps/apple/Generated
 ```
 
 (`.dylib` on macOS, `.so` on Linux — match whatever `cargo build` actually produced.) This generates `ghostnet_core.swift` plus a C header/modulemap that the Xcode project needs to import.
 
-For the real iOS device+simulator build, use `scripts/build-ios-xcframework.sh` from the repo root instead — it cross-compiles for `aarch64-apple-ios` and `aarch64-apple-ios-sim`, regenerates the bindings, and packages `apps/ios/GhostNetCore.xcframework`. Verified working on 2026-08-14; see the comment block at the top of that script for a header-search-path gotcha it works around (`module.modulemap` getting picked up twice and Clang erroring with "redefinition of module").
+For the real device+simulator build, use `scripts/build-xcframework.sh` from the repo root instead — it cross-compiles for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and (since the macOS platform-support milestone, 2026-08-23) `aarch64-apple-darwin`, regenerates the bindings, and packages all three into `apps/apple/GhostNetCore.xcframework`. Verified working on 2026-08-14 (iOS slices) and 2026-08-23 (macOS slice); see the comment block at the top of that script for a header-search-path gotcha it works around (`module.modulemap` getting picked up twice and Clang erroring with "redefinition of module").
 
 ## What's implemented
 

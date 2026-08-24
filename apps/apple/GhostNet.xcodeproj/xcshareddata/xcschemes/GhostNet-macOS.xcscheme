@@ -15,9 +15,9 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "86153E8DCAB77E62E5534A8E"
-               BuildableName = "GhostNet.app"
-               BlueprintName = "GhostNet"
+               BlueprintIdentifier = "382C8C2A6F33E5EE0938AB91"
+               BuildableName = "GhostNet-macOS.app"
+               BlueprintName = "GhostNet-macOS"
                ReferencedContainer = "container:GhostNet.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
@@ -29,23 +29,9 @@
             buildForAnalyzing = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "B759DD5D4E27187FDDCD2D11"
-               BuildableName = "GhostNetTests.xctest"
-               BlueprintName = "GhostNetTests"
-               ReferencedContainer = "container:GhostNet.xcodeproj">
-            </BuildableReference>
-         </BuildActionEntry>
-         <BuildActionEntry
-            buildForTesting = "YES"
-            buildForRunning = "NO"
-            buildForProfiling = "NO"
-            buildForArchiving = "NO"
-            buildForAnalyzing = "NO">
-            <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "0C9848407188A859AA3D7861"
-               BuildableName = "GhostNetUITests.xctest"
-               BlueprintName = "GhostNetUITests"
+               BlueprintIdentifier = "267D08EF7FC2F8CEB887EF31"
+               BuildableName = "GhostNetTests-macOS.xctest"
+               BlueprintName = "GhostNetTests-macOS"
                ReferencedContainer = "container:GhostNet.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
@@ -60,9 +46,9 @@
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "86153E8DCAB77E62E5534A8E"
-            BuildableName = "GhostNet.app"
-            BlueprintName = "GhostNet"
+            BlueprintIdentifier = "382C8C2A6F33E5EE0938AB91"
+            BuildableName = "GhostNet-macOS.app"
+            BlueprintName = "GhostNet-macOS"
             ReferencedContainer = "container:GhostNet.xcodeproj">
          </BuildableReference>
       </MacroExpansion>
@@ -72,20 +58,9 @@
             parallelizable = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "B759DD5D4E27187FDDCD2D11"
-               BuildableName = "GhostNetTests.xctest"
-               BlueprintName = "GhostNetTests"
-               ReferencedContainer = "container:GhostNet.xcodeproj">
-            </BuildableReference>
-         </TestableReference>
-         <TestableReference
-            skipped = "NO"
-            parallelizable = "NO">
-            <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "0C9848407188A859AA3D7861"
-               BuildableName = "GhostNetUITests.xctest"
-               BlueprintName = "GhostNetUITests"
+               BlueprintIdentifier = "267D08EF7FC2F8CEB887EF31"
+               BuildableName = "GhostNetTests-macOS.xctest"
+               BlueprintName = "GhostNetTests-macOS"
                ReferencedContainer = "container:GhostNet.xcodeproj">
             </BuildableReference>
          </TestableReference>
@@ -107,9 +82,9 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "86153E8DCAB77E62E5534A8E"
-            BuildableName = "GhostNet.app"
-            BlueprintName = "GhostNet"
+            BlueprintIdentifier = "382C8C2A6F33E5EE0938AB91"
+            BuildableName = "GhostNet-macOS.app"
+            BlueprintName = "GhostNet-macOS"
             ReferencedContainer = "container:GhostNet.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
@@ -126,9 +101,9 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "86153E8DCAB77E62E5534A8E"
-            BuildableName = "GhostNet.app"
-            BlueprintName = "GhostNet"
+            BlueprintIdentifier = "382C8C2A6F33E5EE0938AB91"
+            BuildableName = "GhostNet-macOS.app"
+            BlueprintName = "GhostNet-macOS"
             ReferencedContainer = "container:GhostNet.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>

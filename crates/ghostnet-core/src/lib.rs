@@ -11,7 +11,7 @@
 //! Builds and tests pass (verified 2026-08-14, see README.md), and as of
 //! Milestone 2 the object model + wire encoding have been exercised over a
 //! real BLE link between two physical iOS devices, not just in-process
-//! (see `apps/ios/Transport/GhostNetBLETransport.swift` and
+//! (see `apps/apple/Transport/GhostNetBLETransport.swift` and
 //! `docs/bitchat-lift-plan.md`).
 //!
 //! Milestone 3 (see `docs/carry-ttl-scope-semantics.md`) added object

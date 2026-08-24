@@ -1,7 +1,7 @@
 import Foundation
 
 // Thin wrapper around the UniFFI-generated bindings for `ghostnet-core`
-// (`apps/ios/Generated/ghostnet_core.swift`).
+// (`apps/apple/Generated/ghostnet_core.swift`).
 //
 // Keep app code talking to `GhostNetStore`, not the generated bindings
 // directly — if UniFFI's generated names/shapes shift slightly across
